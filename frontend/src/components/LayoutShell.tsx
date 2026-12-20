@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import {
   Bell,
-  Bot,
   ChevronDown,
   Compass,
   Flame,
@@ -9,6 +8,7 @@ import {
   KeyRound,
   LogOut,
   Menu,
+  Receipt,
   ShieldCheck,
   ShoppingBag,
   Sparkles,
@@ -118,6 +118,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
             { label: 'Dashboard', path: '/home' },
             { label: 'Explore Food', path: '/discover' },
             { label: 'Campus Crave', path: '/campus-crave' },
+            { label: 'My Orders', path: '/orders' },
             { label: 'AI Buddy', path: '/ai-assistant' },
             { label: 'Student Pass', path: '/student-pass' },
             { label: 'Community', path: '/community' },
@@ -158,8 +159,8 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
           : [
             { label: 'Home', path: '/home', icon: Home },
             { label: 'Discover', path: '/discover', icon: Compass },
-            { label: 'AI', path: '/ai-assistant', icon: Bot },
             { label: 'Crave', path: '/campus-crave', icon: Flame },
+            { label: 'My Orders', path: '/orders', icon: Receipt },
             { label: 'Profile', path: '/profile', icon: User },
           ];
 
@@ -203,18 +204,23 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
           <div className="flex items-center gap-3 lg:gap-4 xl:gap-7 min-w-0">
               <nav
               className={`hidden lg:flex items-center text-[13px] xl:text-sm font-semibold ${
-                navLinks.length > 4 ? 'gap-3 xl:gap-5' : 'gap-3.5 xl:gap-6'
+                navLinks.length > 5
+                  ? 'gap-2.5 xl:gap-4'
+                  : navLinks.length > 4
+                    ? 'gap-3 xl:gap-5'
+                    : 'gap-3.5 xl:gap-6'
               }`}
             >
               {navLinks.map((link) => {
                 const active =
                   currentPath === link.path ||
+                  (link.path === '/orders' && currentPath.startsWith('/orders/')) ||
                   (link.path === '/restaurant/dashboard' && currentPath.startsWith('/restaurant'));
                 return (
                   <button
                     key={link.path}
                     onClick={() => navigate(link.path)}
-                    className={`whitespace-nowrap shrink-0 px-1 py-2 border-b-2 transition-all duration-200 cursor-pointer ${isHeroHome
+                    className={`whitespace-nowrap shrink-0 px-1 py-2 border-b-2 inline-flex items-center gap-1.5 transition-all duration-200 cursor-pointer ${isHeroHome
                       ? active
                         ? 'border-white text-white'
                         : 'border-transparent text-white/90 hover:text-white hover:border-white/60'
@@ -223,6 +229,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                         : 'border-transparent text-[#242424]/80 hover:text-[#FC4C02] hover:border-[#FC4C02]/40'
                       }`}
                   >
+                    {link.path === '/orders' && <Receipt size={15} className="shrink-0" />}
                     {link.label}
                   </button>
                 );
@@ -466,7 +473,6 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 ...(currentUser.role === 'STUDENT'
                   ? [
                     { label: 'Smart Budget', path: '/budget' },
-                    { label: 'Order History', path: '/orders' },
                     { label: 'Campus Hubs', path: '/campuses' },
                     { label: 'Partner Onboarding', path: '/restaurant/onboarding' },
                   ]
@@ -483,8 +489,12 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                   navigate(item.path);
                   setMobileMenuOpen(false);
                 }}
-                className={`block w-full text-left px-3 py-2.5 rounded-xl text-sm font-semibold cursor-pointer ${currentPath === item.path ? 'bg-[#FFF0E8] text-[#FC4C02]' : 'hover:bg-[#FFF8F4]'
-                  }`}
+                className={`block w-full text-left px-3 py-2.5 rounded-xl text-sm font-semibold cursor-pointer ${
+                  currentPath === item.path ||
+                  (item.path === '/orders' && currentPath.startsWith('/orders/'))
+                    ? 'bg-[#FFF0E8] text-[#FC4C02]'
+                    : 'hover:bg-[#FFF8F4]'
+                }`}
               >
                 {item.label}
               </button>
@@ -574,7 +584,7 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
                 <>
                   <li><button onClick={() => navigate('/community')} className="hover:text-white cursor-pointer">Campus Food Community</button></li>
                   <li><button onClick={() => navigate('/campuses')} className="hover:text-white cursor-pointer">Campus Hubs</button></li>
-                  <li><button onClick={() => navigate('/orders')} className="hover:text-white cursor-pointer">Order History</button></li>
+                  <li><button onClick={() => navigate('/orders')} className="hover:text-white cursor-pointer">My Orders</button></li>
                   <li><button onClick={() => navigate('/restaurant/onboarding')} className="hover:text-white cursor-pointer">Register Kitchen Partner</button></li>
                 </>
               ) : currentUser.role === 'RESTAURANT_PARTNER' ? (
@@ -613,7 +623,9 @@ export const LayoutShell: React.FC<{ children: React.ReactNode }> = ({ children 
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white border-t border-black/10 grid grid-cols-5">
         {mobileTabs.map((tab) => {
           const Icon = tab.icon;
-          const active = currentPath === tab.path;
+          const active =
+            currentPath === tab.path ||
+            (tab.path === '/orders' && currentPath.startsWith('/orders/'));
           return (
             <button
               key={tab.path}

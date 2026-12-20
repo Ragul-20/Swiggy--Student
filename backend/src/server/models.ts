@@ -310,6 +310,10 @@ const DropConfirmationSchema = new Schema(
     userName: { type: String, required: true },
     quantity: { type: Number, required: true, min: 1, max: 4 },
     totalAmount: { type: Number, required: true, min: 1 },
+    deliverySlotId: { type: String },
+    deliverySlotLabel: { type: String },
+    batchId: { type: String },
+    orderId: { type: String },
     paymentStatus: {
       type: String,
       enum: ['SIMULATED_HELD', 'SIMULATED_CAPTURED', 'SIMULATED_REFUNDED'],
@@ -405,6 +409,7 @@ export interface OrderDoc {
   userId: string;
   userName: string;
   campusId: string;
+  campusName?: string;
   restaurantId: string;
   restaurantName: string;
   items: {
@@ -417,10 +422,21 @@ export interface OrderDoc {
   }[];
   subtotal: number;
   discount: number;
+  regularDeliveryFee?: number;
+  deliveryFee?: number;
+  deliverySavings?: number;
   totalAmount: number;
   couponCode?: string;
   fulfilmentType: 'DELIVERY' | 'PICKUP';
   deliveryAddress: string;
+  campusCraveCoordinated?: boolean;
+  deliverySlotId?: string;
+  deliverySlotLabel?: string;
+  batchId?: string;
+  batchNumber?: number;
+  batchOrderCount?: number;
+  batchMaxCapacity?: number;
+  estimatedDeliveryWindow?: string;
   paymentMethod?: 'UPI_DEMO' | 'STUDENT_WALLET' | 'PAY_AT_PICKUP';
   paymentStatus?: 'SIMULATED_PAID' | 'SIMULATED_HELD' | 'SIMULATED_REFUNDED';
   linkedDropId?: string;
@@ -437,15 +453,27 @@ const OrderSchema = new Schema<OrderDoc>(
     userId: { type: String, required: true },
     userName: { type: String, required: true },
     campusId: { type: String, required: true },
+    campusName: { type: String },
     restaurantId: { type: String, required: true },
     restaurantName: { type: String, required: true },
     items: { type: [OrderItemSchema], required: true },
     subtotal: { type: Number, required: true, min: 0 },
     discount: { type: Number, default: 0, min: 0 },
+    regularDeliveryFee: { type: Number, default: 0, min: 0 },
+    deliveryFee: { type: Number, default: 0, min: 0 },
+    deliverySavings: { type: Number, default: 0, min: 0 },
     totalAmount: { type: Number, required: true, min: 0 },
     couponCode: { type: String },
     fulfilmentType: { type: String, enum: ['DELIVERY', 'PICKUP'], default: 'DELIVERY' },
     deliveryAddress: { type: String, required: true },
+    campusCraveCoordinated: { type: Boolean, default: false },
+    deliverySlotId: { type: String, index: true },
+    deliverySlotLabel: { type: String },
+    batchId: { type: String, index: true },
+    batchNumber: { type: Number, min: 1 },
+    batchOrderCount: { type: Number, min: 1 },
+    batchMaxCapacity: { type: Number, default: 10 },
+    estimatedDeliveryWindow: { type: String },
     paymentMethod: {
       type: String,
       enum: ['UPI_DEMO', 'STUDENT_WALLET', 'PAY_AT_PICKUP'],
@@ -471,6 +499,7 @@ const OrderSchema = new Schema<OrderDoc>(
 OrderSchema.index({ userId: 1, createdAt: -1 });
 OrderSchema.index({ restaurantId: 1, status: 1 });
 OrderSchema.index({ campusId: 1, status: 1 });
+OrderSchema.index({ campusId: 1, deliverySlotId: 1 });
 
 export interface PaymentDoc {
   _id: string;
@@ -1028,4 +1057,69 @@ export const PasswordResetTokenModel = getOrCreateModel<PasswordResetTokenDoc>('
 export const EmailVerifyTokenModel = getOrCreateModel<EmailVerifyTokenDoc>('EmailVerifyToken', EmailVerifyTokenSchema);
 export const IdempotencyRecordModel = getOrCreateModel<IdempotencyRecordDoc>('IdempotencyRecord', IdempotencyRecordSchema);
 export const AuditLogModel = getOrCreateModel<AuditLogDoc>('AuditLog', AuditLogSchema);
+export interface DeliverySlotDoc {
+  _id: string;
+  id: string;
+  campusId: string;
+  label: string;
+  startHour: number;
+  endHour: number;
+  isAvailable: boolean;
+  confirmedOrdersCount: number;
+  expiresAt?: string;
+}
+
+const DeliverySlotSchema = new Schema<DeliverySlotDoc>(
+  {
+    _id: { type: String, required: true },
+    id: { type: String, required: true, unique: true },
+    campusId: { type: String, required: true, index: true },
+    label: { type: String, required: true },
+    startHour: { type: Number, required: true, min: 0, max: 23 },
+    endHour: { type: Number, required: true, min: 1, max: 24 },
+    isAvailable: { type: Boolean, default: true },
+    confirmedOrdersCount: { type: Number, default: 0, min: 0 },
+    expiresAt: { type: String },
+  },
+  { ...baseOptions, timestamps: true }
+);
+DeliverySlotSchema.index({ campusId: 1, startHour: 1 });
+
+export interface DeliveryBatchDoc {
+  _id: string;
+  id: string;
+  campusId: string;
+  deliverySlotId: string;
+  deliverySlotLabel: string;
+  batchNumber: number;
+  orderCount: number;
+  maxCapacity: number;
+  status: 'OPEN' | 'FULL' | 'DISPATCHED';
+  orderIds: string[];
+  createdAt: string;
+  updatedAt?: string;
+}
+
+const DeliveryBatchSchema = new Schema<DeliveryBatchDoc>(
+  {
+    _id: { type: String, required: true },
+    id: { type: String, required: true, unique: true },
+    campusId: { type: String, required: true, index: true },
+    deliverySlotId: { type: String, required: true, index: true },
+    deliverySlotLabel: { type: String, required: true },
+    batchNumber: { type: Number, required: true, min: 1 },
+    orderCount: { type: Number, required: true, default: 0, min: 0, max: 10 },
+    maxCapacity: { type: Number, required: true, default: 10, min: 1, max: 10 },
+    status: { type: String, enum: ['OPEN', 'FULL', 'DISPATCHED'], default: 'OPEN' },
+    orderIds: { type: [String], default: [] },
+    createdAt: { type: String, required: true },
+    updatedAt: { type: String },
+  },
+  { ...baseOptions }
+);
+DeliveryBatchSchema.index({ campusId: 1, deliverySlotId: 1, batchNumber: 1 }, { unique: true });
+DeliveryBatchSchema.index({ campusId: 1, deliverySlotId: 1, status: 1, orderCount: 1 });
+
 export const FoodReviewModel = getOrCreateModel<FoodReviewDoc>('FoodReview', FoodReviewSchema);
+export const DeliverySlotModel = getOrCreateModel<DeliverySlotDoc>('DeliverySlot', DeliverySlotSchema);
+export const DeliveryBatchModel = getOrCreateModel<DeliveryBatchDoc>('DeliveryBatch', DeliveryBatchSchema);

@@ -3,10 +3,13 @@ import type {
   BudgetExpense,
   Campaign,
   Campus,
+  CampusCravePricingConfig,
   CommunityPoll,
   CommunityPost,
   Coupon,
   Craving,
+  DeliveryBatch,
+  DeliverySlot,
   DemoUser,
   EcosystemState,
   FoodDrop,
@@ -18,6 +21,7 @@ import type {
 } from '../types/swiggy.ts';
 
 const LEGACY_JWT_KEY = 'swiggy_student_jwt_token_v1';
+let memoryAccessToken: string | null = null;
 
 export function getApiBaseUrl(): string {
   const configured = (
@@ -25,17 +29,19 @@ export function getApiBaseUrl(): string {
     (import.meta.env.VITE_API_BASE_URL as string | undefined)
   )?.trim();
   if (!configured) return '';
-  return configured.replace(/\/+$/, '');
+  return configured.replace(/\/+$/, '').replace(/\/api$/i, '');
 }
 
 export function buildApiUrl(path: string): string {
   const base = getApiBaseUrl();
-  return `${base}${path.startsWith('/') ? path : `/${path}`}`;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return `${base}${normalizedPath}`;
 }
 
 /**
- * Auth tokens are never stored in browser localStorage (XSS protection).
- * Authentication uses HttpOnly SameSite cookies managed by the Express backend.
+ * Auth tokens are NEVER stored in browser localStorage or sessionStorage (XSS protection).
+ * Primary persistence uses HttpOnly SameSite cookies; an in-memory Bearer token supports
+ * strict cross-origin browsers where third-party cookies are blocked.
  */
 export function getStoredJwtToken(): string | null {
   try {
@@ -43,10 +49,11 @@ export function getStoredJwtToken(): string | null {
   } catch {
     // Ignore storage access errors
   }
-  return null;
+  return memoryAccessToken;
 }
 
-export function setStoredJwtToken(_token: string | null): void {
+export function setStoredJwtToken(token: string | null): void {
+  memoryAccessToken = token && token.trim() ? token.trim() : null;
   try {
     localStorage.removeItem(LEGACY_JWT_KEY);
   } catch {
@@ -72,7 +79,19 @@ async function attemptCookieRefresh(): Promise<boolean> {
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
       });
-      return res.ok;
+      if (!res.ok) {
+        memoryAccessToken = null;
+        return false;
+      }
+      try {
+        const data = (await res.json()) as { token?: string };
+        if (typeof data?.token === 'string' && data.token.trim()) {
+          memoryAccessToken = data.token.trim();
+        }
+      } catch {
+        // Cookie refresh succeeded even without JSON body
+      }
+      return true;
     } catch {
       return false;
     } finally {
@@ -90,6 +109,9 @@ export async function apiRequest<T>(
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body && !(options.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
+  }
+  if (!headers.has('Authorization') && memoryAccessToken) {
+    headers.set('Authorization', `Bearer ${memoryAccessToken}`);
   }
 
   try {
@@ -150,6 +172,8 @@ export interface BackendHealth {
   mongoConnected: boolean;
   authMode: 'JWT';
   demoModeEnabled: boolean;
+  demoLoginEnabled?: boolean;
+  platformAdminDemoEnabled?: boolean;
 }
 
 export const apiClient = {
@@ -203,7 +227,13 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  logout: () => apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  logout: async () => {
+    const res = await apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }, false);
+    if (res.ok) {
+      memoryAccessToken = null;
+    }
+    return res;
+  },
   verifyEmailRequest: () =>
     apiRequest<{ ok: boolean; message: string; verificationToken?: string }>(
       '/api/auth/verify-email/request',
@@ -237,6 +267,9 @@ export const apiClient = {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
+  getOrders: () => apiRequest<{ orders: Order[] }>('/api/orders'),
+  getOrderById: (orderId: string) =>
+    apiRequest<{ order: Order }>(`/api/orders/${encodeURIComponent(orderId)}`),
   placeOrder: (payload: {
     items: { menuItemId: string; quantity: number; selectedAddonIds?: string[] }[];
     fulfilmentType: 'DELIVERY' | 'PICKUP';
@@ -244,6 +277,8 @@ export const apiClient = {
     couponCode?: string;
     paymentMethod?: 'UPI_DEMO' | 'STUDENT_WALLET' | 'PAY_AT_PICKUP';
     campusId?: string;
+    campusCraveCoordinated?: boolean;
+    deliverySlotId?: string;
   }) =>
     apiRequest<{ orders: Order[] }>('/api/orders', {
       method: 'POST',
@@ -283,12 +318,42 @@ export const apiClient = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  confirmFoodDrop: (dropId: string, quantity = 1) =>
-    apiRequest<{ drop: FoodDrop; justActivated: boolean }>(
+  confirmFoodDrop: (dropId: string, quantity = 1, deliverySlotId?: string) =>
+    apiRequest<{ drop: FoodDrop; justActivated: boolean; order?: Order }>(
       `/api/food-drops/${encodeURIComponent(dropId)}/confirm`,
       {
         method: 'POST',
-        body: JSON.stringify({ quantity }),
+        body: JSON.stringify({ quantity, deliverySlotId }),
+      }
+    ),
+  getCampusCraveSlots: (campusId?: string) =>
+    apiRequest<{
+      slots: DeliverySlot[];
+      batches: DeliveryBatch[];
+      pricing: CampusCravePricingConfig;
+    }>(
+      `/api/campus-crave/slots${campusId ? `?campusId=${encodeURIComponent(campusId)}` : ''}`
+    ),
+  getCampusCraveBatches: (campusId?: string, deliverySlotId?: string) => {
+    const params = new URLSearchParams();
+    if (campusId) params.set('campusId', campusId);
+    if (deliverySlotId) params.set('deliverySlotId', deliverySlotId);
+    const qs = params.toString();
+    return apiRequest<{
+      batches: DeliveryBatch[];
+      slots: DeliverySlot[];
+      pricing: CampusCravePricingConfig;
+    }>(`/api/campus-crave/batches${qs ? `?${qs}` : ''}`);
+  },
+  updateDeliverySlot: (
+    slotId: string,
+    patch: { isAvailable?: boolean; expiresAt?: string | null }
+  ) =>
+    apiRequest<{ slot: DeliverySlot }>(
+      `/api/campus-crave/slots/${encodeURIComponent(slotId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
       }
     ),
   expireFoodDrop: (dropId: string) =>

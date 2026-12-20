@@ -31,8 +31,6 @@ export const LoginPage: React.FC<{
     ecosystem,
     demoAccounts,
     currentUser,
-    switchDemoUser,
-    signInWithGoogle,
     signInWithEmail,
     signUpWithEmail,
     sendPhoneOtp,
@@ -65,6 +63,7 @@ export const LoginPage: React.FC<{
   const [demoOtpHint, setDemoOtpHint] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [submittingDemoId, setSubmittingDemoId] = useState<string | null>(null);
   const [verificationSentTo, setVerificationSentTo] = useState('');
 
   useEffect(() => {
@@ -83,8 +82,26 @@ export const LoginPage: React.FC<{
     navigate('/');
   };
 
-  const handleSelectDemo = (userId: string) => {
-    switchDemoUser(userId, { redirectToDashboard: true });
+  const handleUseDemoAccount = async (account: (typeof demoAccounts)[number]) => {
+    if (submitting || submittingDemoId) return;
+    setFormError(null);
+    setMode('signin');
+    setAuthMethod('email');
+    const demoPass = account.demoPassword || 'demo123';
+    setEmail(account.email);
+    setPassword(demoPass);
+    setSubmittingDemoId(account.id);
+    try {
+      const res = await signInWithEmail(account.email, demoPass);
+      if (!res.ok) {
+        setFormError(
+          res.error ||
+            `Demo login failed for ${account.email}. Verify your MongoDB users are seeded or check your password.`
+        );
+      }
+    } finally {
+      setSubmittingDemoId(null);
+    }
   };
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
@@ -97,9 +114,9 @@ export const LoginPage: React.FC<{
           setFormError('Enter your email and a valid password (min 6 characters).');
           return;
         }
-        const ok = await signInWithEmail(email, password);
-        if (!ok) {
-          setFormError('Invalid email or password. Please check your credentials.');
+        const res = await signInWithEmail(email, password);
+        if (!res.ok) {
+          setFormError(res.error || 'Invalid email or password. Please check your credentials.');
         }
       } else if (mode === 'forgot') {
         const ok = await sendPasswordReset(email);
@@ -115,11 +132,19 @@ export const LoginPage: React.FC<{
         }
         await updatePassword(password);
       } else {
-        if (!name.trim() || !email.trim() || password.length < 6) {
-          setFormError('Please fill in your name, email, and a password (min 6 characters).');
+        if (name.trim().length < 2) {
+          setFormError('Please enter your full name (at least 2 characters).');
           return;
         }
-        const ok = await signUpWithEmail({
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+          setFormError('Please enter a valid email address.');
+          return;
+        }
+        if (password.length < 6) {
+          setFormError('Password must be at least 6 characters.');
+          return;
+        }
+        const res = await signUpWithEmail({
           name,
           email,
           password,
@@ -127,10 +152,10 @@ export const LoginPage: React.FC<{
           campusId,
           collegeIdNumber,
         });
-        if (ok && email) {
+        if (res.ok && email) {
           setVerificationSentTo(email.trim().toLowerCase());
-        } else if (!ok) {
-          setFormError('Could not create account. Review your details or sign in instead.');
+        } else if (!res.ok) {
+          setFormError(res.error || 'Could not create account. Review your details or sign in instead.');
         }
       }
     } finally {
@@ -614,28 +639,8 @@ export const LoginPage: React.FC<{
             </form>
           )}
 
-          <div className="relative my-3 text-center">
-            <div className="border-t border-black/10" />
-            <span className="bg-white px-3 text-[11px] font-semibold text-[#686868] relative -top-2.5">
-              OR
-            </span>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void signInWithGoogle()}
-            className="w-full py-3 px-4 rounded-xl bg-[#242424] hover:bg-black text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
-          >
-            <ShieldCheck size={16} />
-            {isAuthenticated
-              ? 'Connected via Active JWT Session'
-              : backendMode === 'MONGODB_LIVE'
-                ? 'Quick Sign In (Local / Demo JWT)'
-                : 'Continue as Demo Student (Aarav Sharma)'}
-          </button>
-
           {/* Dedicated Role Registration Links */}
-          <div className="flex items-center justify-between text-[11px] pt-1">
+          <div className="flex items-center justify-between text-[11px] pt-2 border-t border-black/8">
             <button
               type="button"
               onClick={() => {
@@ -660,32 +665,50 @@ export const LoginPage: React.FC<{
             </button>
           </div>
 
-          {/* Dev/Demo Mode Quick Role Switcher (strictly gated) */}
-          {isDemoModeEnabled && (
-            <div className="pt-4 border-t border-black/10 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <p className="text-[11px] font-bold uppercase tracking-wider text-[#FC4C02]">
-                  Quick Demo Login (Dev / Demo Only)
-                </p>
-                <span className="text-[10px] font-semibold text-[#686868]">Off in Prod</span>
+          {/* Controlled Hackathon Demo Accounts (real backend JWT + MongoDB auth) */}
+          {isDemoModeEnabled && demoAccounts.length > 0 && (
+            <div className="pt-4 border-t border-black/10 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-extrabold uppercase tracking-wider text-[#FC4C02]">
+                    Demo Accounts — Try the App
+                  </p>
+                  <p className="text-[11px] text-[#686868] mt-0.5">
+                    Autofills credentials and authenticates via backend JWT
+                    {backendMode === 'MONGODB_LIVE' ? ' & MongoDB' : ' (Local Demo Store)'}.
+                  </p>
+                </div>
+                <span className="px-2 py-0.5 rounded-full bg-[#FFF0E8] text-[#FC4C02] text-[10px] font-bold shrink-0">
+                  Demo Mode
+                </span>
               </div>
-              <div className="grid grid-cols-2 gap-2">
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {demoAccounts.map((u) => {
                   const active = isAuthenticated && currentUser.id === u.id;
+                  const busy = submittingDemoId === u.id;
                   return (
                     <button
                       key={u.id}
                       type="button"
-                      onClick={() => handleSelectDemo(u.id)}
-                      className={`text-left p-2.5 rounded-xl border transition-all cursor-pointer ${active
-                        ? 'bg-[#FFF0E8] border-[#FC4C02]'
-                        : 'bg-[#FFF8F4] border-black/8 hover:border-[#FC4C02]/40'
-                        }`}
+                      disabled={Boolean(submittingDemoId) || submitting}
+                      onClick={() => void handleUseDemoAccount(u)}
+                      className={`text-left p-3 rounded-xl border transition-all cursor-pointer disabled:opacity-60 ${
+                        active
+                          ? 'bg-[#FFF0E8] border-[#FC4C02] ring-1 ring-[#FC4C02]/30'
+                          : 'bg-[#FFF8F4] border-black/10 hover:border-[#FC4C02]/50 hover:bg-white hover:shadow-xs'
+                      }`}
                     >
                       <p className="font-bold text-xs text-[#242424] truncate">{u.name}</p>
-                      <p className="text-[10px] font-semibold text-[#686868] truncate mt-0.5">
+                      <p className="text-[10px] font-bold text-[#FC4C02] uppercase mt-0.5 truncate">
                         {u.role.replace(/_/g, ' ')}
                       </p>
+                      <p className="text-[10px] font-mono-num text-[#686868] truncate mt-1">
+                        {u.email}
+                      </p>
+                      <span className="mt-2 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#242424] text-white text-[10px] font-bold">
+                        {busy ? 'Signing in...' : 'Use Demo Account →'}
+                      </span>
                     </button>
                   );
                 })}

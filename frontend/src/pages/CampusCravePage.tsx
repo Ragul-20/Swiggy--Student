@@ -63,12 +63,41 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
   const [confirmingDrop, setConfirmingDrop] = useState<FoodDrop | null>(null);
   const [confirmQty, setConfirmQty] = useState(1);
   const [paymentMethod, setPaymentMethod] = useState<'UPI_DEMO' | 'STUDENT_WALLET'>('UPI_DEMO');
+  const [selectedSlotId, setSelectedSlotId] = useState('');
   const [submittingConfirm, setSubmittingConfirm] = useState(false);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
+
+  const pricing = ecosystem.craveDeliveryPricing || {
+    regularDeliveryFee: 40,
+    campusCraveDeliveryFee: 10,
+    potentialSavings: 30,
+    maxBatchSize: 10,
+    isPrototypePricing: true as const,
+  };
+  const pricingLabel =
+    'Illustrative Prototype Pricing (Not official Swiggy prices · ₹0 student subscription)';
+
+  const campusSlots = (ecosystem.deliverySlots || [])
+    .filter((s) => s.campusId === selectedCampusId)
+    .sort((a, b) => a.startHour - b.startHour);
+
+  const campusBatches = (ecosystem.deliveryBatches || []).filter(
+    (b) => b.campusId === selectedCampusId
+  );
+
+  const isSlotUnavailable = (slot: { isAvailable: boolean; expiresAt?: string }) =>
+    !slot.isAvailable || (Boolean(slot.expiresAt) && new Date(slot.expiresAt!).getTime() <= nowMs);
+
+  useEffect(() => {
+    const firstValid = campusSlots.find((s) => !isSlotUnavailable(s));
+    if (!selectedSlotId || !campusSlots.some((s) => s.id === selectedSlotId && !isSlotUnavailable(s))) {
+      setSelectedSlotId(firstValid?.id || '');
+    }
+  }, [selectedCampusId, campusSlots.length]);
 
   const qLower = craveSearch.trim().toLowerCase();
   const campusCravings = ecosystem.cravings.filter(
@@ -124,7 +153,12 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
     if (!confirmingDrop || submittingConfirm) return;
     setSubmittingConfirm(true);
     try {
-      const ok = await confirmFoodDropOrder(confirmingDrop.id, confirmQty, paymentMethod);
+      const ok = await confirmFoodDropOrder(
+        confirmingDrop.id,
+        confirmQty,
+        paymentMethod,
+        selectedSlotId || undefined
+      );
       if (ok) {
         setConfirmingDrop(null);
       }
@@ -135,11 +169,17 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
 
   const renderEscrowModal = () => {
     if (!confirmingDrop) return null;
-    const total = confirmingDrop.offerPrice * confirmQty;
+    const isCoordinatedDelivery = confirmingDrop.fulfilmentType === 'HOSTEL_DROP';
+    const itemSubtotal = confirmingDrop.offerPrice * confirmQty;
+    const deliveryFee = isCoordinatedDelivery ? pricing.campusCraveDeliveryFee : 0;
+    const total = itemSubtotal + deliveryFee;
     const willActivate = confirmingDrop.confirmedCount + confirmQty >= confirmingDrop.minOrders;
     const maxRemaining = confirmingDrop.maxQuantity
       ? Math.max(1, confirmingDrop.maxQuantity - confirmingDrop.confirmedCount)
       : 4;
+    const dropSlots = (ecosystem.deliverySlots || [])
+      .filter((s) => s.campusId === confirmingDrop.campusId)
+      .sort((a, b) => a.startHour - b.startHour);
 
     return (
       <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
@@ -179,6 +219,58 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
               </button>
             </div>
           </div>
+
+          <div className="space-y-2">
+            <p className="text-xs font-bold text-[#686868]">Smart Delivery Slot (Auto-Batch Max 10)</p>
+            <div className="grid grid-cols-2 gap-2">
+              {dropSlots.map((slot) => {
+                const disabled = isSlotUnavailable(slot);
+                const selected = selectedSlotId === slot.id;
+                return (
+                  <button
+                    key={slot.id}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => setSelectedSlotId(slot.id)}
+                    className={`p-2.5 rounded-xl border text-left text-xs transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                      selected
+                        ? 'bg-[#FFF0E8] border-[#FC4C02] text-[#FC4C02] font-bold'
+                        : 'bg-[#FFF8F4] border-black/8 text-[#242424]'
+                    }`}
+                  >
+                    <p className="font-bold">{slot.label}</p>
+                    <p className="text-[11px] text-[#686868] tabular-nums">
+                      {disabled ? 'Unavailable / Expired' : `${slot.confirmedOrdersCount} confirmed orders`}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {isCoordinatedDelivery && (
+            <div className="bg-[#FFF8F4] rounded-2xl p-3.5 text-xs space-y-1.5 border border-black/5 tabular-nums">
+              <div className="flex justify-between text-[#686868]">
+                <span>Item Subtotal</span>
+                <span>₹{itemSubtotal}</span>
+              </div>
+              <div className="flex justify-between text-[#686868]">
+                <span>Regular Delivery Fee</span>
+                <span className="line-through">₹{pricing.regularDeliveryFee}</span>
+              </div>
+              <div className="flex justify-between text-[#242424] font-semibold">
+                <span>Campus Crave Delivery Fee</span>
+                <span>₹{pricing.campusCraveDeliveryFee}</span>
+              </div>
+              <div className="flex justify-between text-[#16A36A] font-bold">
+                <span>Potential Student Savings</span>
+                <span>₹{pricing.potentialSavings}</span>
+              </div>
+              <p className="text-[10px] text-[#686868] pt-1 border-t border-black/5">
+                {pricingLabel}
+              </p>
+            </div>
+          )}
 
           <div className="space-y-2">
             <p className="text-xs font-bold text-[#686868]">Simulated Escrow Method</p>
@@ -587,6 +679,81 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
           </div>
         </div>
       )}
+
+      {/* Smart Delivery Slots & Automatic Batch Aggregation Board */}
+      <div className="bg-white rounded-[24px] p-5 sm:p-6 border border-black/8 shadow-sm space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <p className="text-xs font-bold uppercase tracking-wider text-[#FC4C02]">
+              Smart Delivery Slots · Auto-Batching (Max 10 Orders / Batch)
+            </p>
+            <h2 className="font-display text-lg font-extrabold text-[#242424] mt-0.5">
+              Lunch Window Batch Coordination — {selectedCampus.collegeName}
+            </h2>
+            <p className="text-xs text-[#686868] mt-0.5">
+              Independent orders in the same campus &amp; slot automatically combine into batches of up to 10. Delivery drops from ₹{pricing.regularDeliveryFee} to <strong className="text-[#16A36A]">₹{pricing.campusCraveDeliveryFee} (Save ₹{pricing.potentialSavings})</strong> · {pricingLabel}.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('/cart')}
+            className="shrink-0 px-4 py-2.5 rounded-xl bg-[#FFF0E8] hover:bg-[#FC4C02] text-[#FC4C02] hover:text-white text-xs font-bold transition-colors cursor-pointer"
+          >
+            Schedule Smart Delivery →
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {campusSlots.map((slot) => {
+            const disabled = isSlotUnavailable(slot);
+            const slotBatches = campusBatches
+              .filter((b) => b.deliverySlotId === slot.id)
+              .sort((a, b) => b.batchNumber - a.batchNumber);
+            const activeBatch =
+              slotBatches.find((b) => b.status === 'OPEN' && b.orderCount < 10) || slotBatches[0];
+            const remainingCap = activeBatch
+              ? Math.max(0, activeBatch.maxCapacity - activeBatch.orderCount)
+              : 10;
+
+            return (
+              <div
+                key={slot.id}
+                className={`p-4 rounded-2xl border ${
+                  disabled
+                    ? 'bg-black/[0.03] border-black/8 opacity-65'
+                    : 'bg-[#FFF8F4] border-[#FC4C02]/15'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-sm text-[#242424]">{slot.label}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      disabled
+                        ? 'bg-red-50 text-red-600'
+                        : 'bg-[#ECFDF5] text-[#16A36A]'
+                    }`}
+                  >
+                    {disabled ? 'CLOSED' : 'OPEN'}
+                  </span>
+                </div>
+                <p className="text-xs font-bold text-[#FC4C02] mt-2 tabular-nums">
+                  {slot.confirmedOrdersCount} confirmed orders
+                </p>
+                <p className="text-[11px] text-[#686868] mt-1 tabular-nums">
+                  {activeBatch
+                    ? `Batch #${activeBatch.batchNumber} (${activeBatch.orderCount}/${activeBatch.maxCapacity}) · ${remainingCap} spots left`
+                    : 'Batch #1 ready (0/10 · 10 spots left)'}
+                </p>
+                {slotBatches.length > 1 && (
+                  <p className="text-[10px] font-semibold text-[#16A36A] mt-0.5">
+                    {slotBatches.length} coordinated batches active
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
 
       {/* Post a Craving Form */}
       {showPostForm && (

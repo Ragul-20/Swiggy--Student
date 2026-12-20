@@ -84,4 +84,21 @@ test.describe('10 - Homepage Demo Login Modal & 4-Role Access', () => {
     });
     expect(demoAttempt.status()).toBe(403);
   });
+
+  test('Sign In page shows Demo Accounts — Try the App and autofills real /api/auth/login', async ({ page }) => {
+    await page.goto('/login');
+    const dialog = page.getByRole('dialog', { name: 'Swiggy Student Authentication' });
+    await expect(dialog.getByText('Demo Accounts — Try the App')).toBeVisible();
+
+    const useButtons = dialog.getByRole('button', { name: /Use Demo Account/i });
+    expect(await useButtons.count()).toBeGreaterThanOrEqual(4);
+
+    // Clicking "Use Demo Account" hits real POST /api/auth/login (not /api/auth/demo-login)
+    const [loginRes] = await Promise.all([
+      page.waitForResponse((r) => r.url().includes('/api/auth/login') && r.request().method() === 'POST'),
+      dialog.getByRole('button', { name: 'Aarav Sharma STUDENT' }).click(),
+    ]);
+    expect(loginRes.status()).toBe(200);
+    await expect(page).toHaveURL(/\/home$/);
+  });
 });

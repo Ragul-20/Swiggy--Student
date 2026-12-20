@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import type mongoose from 'mongoose';
 import { INITIAL_ECOSYSTEM_STATE } from '../data/seedData.ts';
 import type {
   AppNotification,
@@ -6,11 +7,14 @@ import type {
   BudgetExpense,
   Campaign,
   Campus,
+  CampusCravePricingConfig,
   CommunityComment,
   CommunityPoll,
   CommunityPost,
   Coupon,
   Craving,
+  DeliveryBatch,
+  DeliverySlot,
   DemoUser,
   EcosystemState,
   FoodDrop,
@@ -24,13 +28,24 @@ import type {
 } from '../types/swiggy.ts';
 import {
   bindLocalUserLookup,
+  checkLocalPassword,
+  getControlledDemoPassword,
   hashOpaqueToken,
   hashPassword,
+  isDemoLoginConfigured,
+  isPlatformAdminDemoConfigured,
   revokeAllUserSessions,
   sanitizePublicUser,
   verifyPassword,
 } from './authService.ts';
-import { isMongoConnected, normalizeDishPoolKey, runInMongoTransaction } from './db.ts';
+import {
+  buildDefaultSlotsForCampuses,
+  connectMongoIfConfigured,
+  getLastMongoError,
+  isMongoConnected,
+  normalizeDishPoolKey,
+  runInMongoTransaction,
+} from './db.ts';
 import {
   AuditLogModel,
   BudgetExpenseModel,
@@ -40,6 +55,8 @@ import {
   CommunityPostModel,
   CouponModel,
   CravingModel,
+  DeliveryBatchModel,
+  DeliverySlotModel,
   DemandPoolModel,
   EmailVerifyTokenModel,
   FoodDropModel,
@@ -100,9 +117,9 @@ function initLocalPasswords(): void {
   localVerifyTokens.clear();
   localIdempotency.clear();
   localAuditLogs = [];
-  const defaultHash = hashPassword('demo123');
   for (const u of localStore.users) {
-    localPasswordMap.set(u.id, defaultHash);
+    const pw = getControlledDemoPassword(u.role) || 'demo123';
+    localPasswordMap.set(u.id, hashPassword(pw));
     if (typeof u.dailyBudget !== 'number') u.dailyBudget = 150;
     if (typeof u.emailVerified !== 'boolean') u.emailVerified = true;
   }
@@ -247,22 +264,52 @@ export function replaceLocalStore(next: EcosystemState): void {
   broadcastRealtimeEvent('ecosystem:update', { reason: 'sync' });
 }
 
-export const SEEDED_DEMO_USER_IDS = new Set(
-  INITIAL_ECOSYSTEM_STATE.users.map((u) => u.id)
-);
+export const SEEDED_DEMO_ORDER = INITIAL_ECOSYSTEM_STATE.users.map((u) => u.id);
+export const SEEDED_DEMO_USER_IDS = new Set(SEEDED_DEMO_ORDER);
+const SEEDED_MENU_ORDER = new Map(INITIAL_ECOSYSTEM_STATE.menuItems.map((m, i) => [m.id, i]));
+
+function sortMenuItemsConsistently(items: MenuItem[]): MenuItem[] {
+  return [...items].sort((a, b) => {
+    const aSeedIdx = SEEDED_MENU_ORDER.get(a.id);
+    const bSeedIdx = SEEDED_MENU_ORDER.get(b.id);
+    if (aSeedIdx === undefined && bSeedIdx === undefined) {
+      return b.id.localeCompare(a.id);
+    }
+    if (aSeedIdx === undefined) return -1;
+    if (bSeedIdx === undefined) return 1;
+    return aSeedIdx - bSeedIdx;
+  });
+}
 
 export async function getDemoAccountsList(): Promise<DemoUser[]> {
+  const allowDemo = isDemoLoginConfigured();
+  if (!allowDemo) return [];
+  const allowAdminDemo = isPlatformAdminDemoConfigured();
+
+  let rawUsers: DemoUser[];
   if (isMongoConnected()) {
     const docs = await UserModel.find({
-      id: { $in: Array.from(SEEDED_DEMO_USER_IDS) },
+      id: { $in: SEEDED_DEMO_ORDER },
     }).lean();
-    return docs.map((d) =>
-      sanitizePublicUser(stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as DemoUser)
+    rawUsers = docs.map((d) =>
+      stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as DemoUser
     );
+  } else {
+    rawUsers = localStore.users.filter((u) => SEEDED_DEMO_USER_IDS.has(u.id));
   }
-  return localStore.users
-    .filter((u) => SEEDED_DEMO_USER_IDS.has(u.id))
-    .map(sanitizePublicUser);
+
+  const orderIndex = new Map(SEEDED_DEMO_ORDER.map((id, i) => [id, i]));
+  return rawUsers
+    .filter((u) => {
+      if (u.role === 'PLATFORM_ADMIN' && !allowAdminDemo) return false;
+      return Boolean(getControlledDemoPassword(u.role));
+    })
+    .sort((a, b) => (orderIndex.get(a.id) ?? 99) - (orderIndex.get(b.id) ?? 99))
+    .map((u) => {
+      const clean = sanitizePublicUser(u);
+      const demoPassword = getControlledDemoPassword(clean.role);
+      return demoPassword ? { ...clean, demoPassword } : clean;
+    });
 }
 
 function stripMongoDoc<T extends Record<string, unknown>>(doc: T): Omit<T, '_id'> {
@@ -314,10 +361,27 @@ export async function registerUserAccount(input: {
 }): Promise<DemoUser> {
   const name = input.name.trim();
   const email = input.email.trim().toLowerCase();
-  if (!name) throw new ApiError(400, 'Please enter your full name.');
-  if (!email || !email.includes('@')) throw new ApiError(400, 'Please enter a valid email address.');
+  if (name.length < 2) throw new ApiError(400, 'Please enter your full name (at least 2 characters).');
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new ApiError(400, 'Please enter a valid email address.');
+  }
   if (!input.password || input.password.length < 6) {
     throw new ApiError(400, 'Password must be at least 6 characters.');
+  }
+
+  // Strictly require an active MongoDB Atlas connection for account registration (no in-memory fallback)
+  if (!isMongoConnected()) {
+    await connectMongoIfConfigured();
+  }
+  if (!isMongoConnected()) {
+    const reason = getLastMongoError();
+    const isWhitelistIssue = Boolean(reason && /whitelist|serverSelectionTimeout|ENOTFOUND|ECONNREFUSED/i.test(reason));
+    throw new ApiError(
+      503,
+      isWhitelistIssue
+        ? 'Database connection unavailable: MongoDB Atlas rejected this server IP. Whitelist your IP in MongoDB Atlas Network Access and try again.'
+        : 'Database connection unavailable: MongoDB Atlas must be connected to create new accounts.'
+    );
   }
 
   // Strictly forbid self-registration as CAMPUS_ADMIN or PLATFORM_ADMIN
@@ -325,7 +389,7 @@ export async function registerUserAccount(input: {
     input.role === 'RESTAURANT_PARTNER' ? 'RESTAURANT_PARTNER' : 'STUDENT';
   const campusId = input.campusId?.trim() || 'iit-madras';
   const passwordHash = hashPassword(input.password);
-  const id = `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = `usr-${crypto.randomUUID()}`;
 
   const newUser: DemoUser = {
     id,
@@ -347,29 +411,32 @@ export async function registerUserAccount(input: {
     notificationsEnabled: true,
   };
 
-  if (isMongoConnected()) {
-    const existing = await UserModel.findOne({ email }).lean();
-    if (existing) {
-      throw new ApiError(409, 'An account with this email already exists. Please sign in.');
-    }
+  const existing = await UserModel.findOne({ email }).lean();
+  if (existing) {
+    throw new ApiError(409, 'An account with this email already exists. Please sign in.');
+  }
+
+  try {
     await UserModel.create({ ...newUser, _id: newUser.id, passwordHash });
-    if (newUser.rewardPoints > 0) {
-      await RewardLedgerModel.create({
-        _id: `rew-${Date.now()}`,
-        id: `rew-${Date.now()}`,
-        userId: newUser.id,
-        delta: newUser.rewardPoints,
-        type: 'EARNED',
-        reason: 'Welcome Student Pass bonus',
-        createdAt: new Date().toISOString(),
-      });
-    }
-  } else {
-    if (localStore.users.some((u) => u.email.toLowerCase() === email)) {
+  } catch (err: unknown) {
+    const mongoErr = err as { code?: number } | undefined;
+    if (mongoErr?.code === 11000) {
       throw new ApiError(409, 'An account with this email already exists. Please sign in.');
     }
-    localStore.users.push(newUser);
-    localPasswordMap.set(newUser.id, passwordHash);
+    throw err;
+  }
+
+  if (newUser.rewardPoints > 0) {
+    const rewId = `rew-${crypto.randomUUID()}`;
+    await RewardLedgerModel.create({
+      _id: rewId,
+      id: rewId,
+      userId: newUser.id,
+      delta: newUser.rewardPoints,
+      type: 'EARNED',
+      reason: 'Welcome Student Pass bonus',
+      createdAt: new Date().toISOString(),
+    });
   }
 
   await addNotificationRecord({
@@ -754,23 +821,497 @@ export async function updateOwnProfile(
   return sanitizePublicUser(localStore.users[idx]);
 }
 
+// ---------- CAMPUS CRAVE SLOTS, SMART BATCH AGGREGATION & PRICING ----------
+
+export const MAX_DELIVERY_BATCH_SIZE = 10;
+
+export function getCampusCraveDeliveryPricing(): CampusCravePricingConfig {
+  const rawRegular = process.env.CAMPUS_CRAVE_REGULAR_DELIVERY_FEE;
+  const rawCrave = process.env.CAMPUS_CRAVE_DELIVERY_FEE;
+  const regularDeliveryFee =
+    rawRegular !== undefined && Number.isFinite(Number(rawRegular))
+      ? Math.max(0, Math.round(Number(rawRegular)))
+      : 40;
+  const campusCraveDeliveryFee =
+    rawCrave !== undefined && Number.isFinite(Number(rawCrave))
+      ? Math.max(0, Math.round(Number(rawCrave)))
+      : 10;
+  const potentialSavings = Math.max(0, regularDeliveryFee - campusCraveDeliveryFee);
+  return {
+    regularDeliveryFee,
+    campusCraveDeliveryFee,
+    potentialSavings,
+    maxBatchSize: MAX_DELIVERY_BATCH_SIZE,
+    isPrototypePricing: true,
+  };
+}
+
+function ensureLocalSlotsForCampus(campusId: string): DeliverySlot[] {
+  if (!Array.isArray(localStore.deliverySlots)) {
+    localStore.deliverySlots = [];
+  }
+  if (!Array.isArray(localStore.deliveryBatches)) {
+    localStore.deliveryBatches = [];
+  }
+  const existing = localStore.deliverySlots.filter((s) => s.campusId === campusId);
+  if (existing.length > 0) return existing;
+  const generated = buildDefaultSlotsForCampuses([{ id: campusId }]);
+  localStore.deliverySlots.push(...generated);
+  return generated;
+}
+
+function isSlotExpiredOrUnavailable(slot: Pick<DeliverySlot, 'isAvailable' | 'expiresAt'>): boolean {
+  if (!slot.isAvailable) return true;
+  if (slot.expiresAt && new Date(slot.expiresAt).getTime() <= Date.now()) return true;
+  return false;
+}
+
+async function resolveCampusName(
+  campusId: string,
+  session?: mongoose.ClientSession | null
+): Promise<string> {
+  if (isMongoConnected()) {
+    const campus = await CampusModel.findOne({ id: campusId })
+      .session(session || null)
+      .lean();
+    return campus?.collegeName || campusId;
+  }
+  return localStore.campuses.find((c) => c.id === campusId)?.collegeName || campusId;
+}
+
+async function ensureMongoSlotsForCampus(campusId: string): Promise<void> {
+  const count = await DeliverySlotModel.countDocuments({ campusId });
+  if (count > 0) return;
+  const campusExists = await CampusModel.findOne({ id: campusId }).lean();
+  if (!campusExists) return;
+  const defaults = buildDefaultSlotsForCampuses([{ id: campusId }]);
+  await Promise.all(
+    defaults.map((slot) =>
+      DeliverySlotModel.updateOne(
+        { id: slot.id },
+        { $setOnInsert: { ...slot, _id: slot.id } },
+        { upsert: true }
+      )
+    )
+  );
+}
+
+async function resolveValidDeliverySlot(
+  campusId: string,
+  deliverySlotId: string,
+  session?: mongoose.ClientSession | null
+): Promise<DeliverySlot> {
+  const trimmedId = deliverySlotId.trim();
+  if (!trimmedId) {
+    throw new ApiError(400, 'Please select an available Campus Crave delivery slot.');
+  }
+  if (isMongoConnected()) {
+    const doc = await DeliverySlotModel.findOne({ id: trimmedId, campusId })
+      .session(session || null)
+      .lean();
+    if (!doc) {
+      throw new ApiError(400, 'Selected delivery slot does not belong to this campus or was not found.');
+    }
+    const slot = stripMongoDoc(doc as unknown as Record<string, unknown>) as unknown as DeliverySlot;
+    if (!slot.isAvailable) {
+      throw new ApiError(400, `Delivery slot "${slot.label}" is currently unavailable.`);
+    }
+    if (slot.expiresAt && new Date(slot.expiresAt).getTime() <= Date.now()) {
+      throw new ApiError(400, `Delivery slot "${slot.label}" has expired.`);
+    }
+    return slot;
+  }
+
+  ensureLocalSlotsForCampus(campusId);
+  const localSlot = (localStore.deliverySlots || []).find(
+    (s) => s.id === trimmedId && s.campusId === campusId
+  );
+  if (!localSlot) {
+    throw new ApiError(400, 'Selected delivery slot does not belong to this campus or was not found.');
+  }
+  if (!localSlot.isAvailable) {
+    throw new ApiError(400, `Delivery slot "${localSlot.label}" is currently unavailable.`);
+  }
+  if (localSlot.expiresAt && new Date(localSlot.expiresAt).getTime() <= Date.now()) {
+    throw new ApiError(400, `Delivery slot "${localSlot.label}" has expired.`);
+  }
+  return localSlot;
+}
+
+async function pickFirstAvailableSlotIfPresent(
+  campusId: string,
+  session?: mongoose.ClientSession | null
+): Promise<DeliverySlot | null> {
+  if (isMongoConnected()) {
+    const docs = await DeliverySlotModel.find({ campusId, isAvailable: true })
+      .sort({ startHour: 1 })
+      .session(session || null)
+      .lean();
+    const mapped = docs.map(
+      (d) => stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as DeliverySlot
+    );
+    return mapped.find((s) => !isSlotExpiredOrUnavailable(s)) || null;
+  }
+  const slots = ensureLocalSlotsForCampus(campusId);
+  return slots
+    .slice()
+    .sort((a, b) => a.startHour - b.startHour)
+    .find((s) => !isSlotExpiredOrUnavailable(s)) || null;
+}
+
+async function assignOrderToBatchAtomic(params: {
+  orderId: string;
+  campusId: string;
+  slot: DeliverySlot;
+  session?: mongoose.ClientSession | null;
+}): Promise<{ batch: DeliveryBatch; batchOrderCount: number; confirmedOrdersCount: number }> {
+  const { orderId, campusId, slot, session } = params;
+  const nowIso = new Date().toISOString();
+
+  if (isMongoConnected()) {
+    const incremented = await DeliveryBatchModel.findOneAndUpdate(
+      {
+        campusId,
+        deliverySlotId: slot.id,
+        status: 'OPEN',
+        orderCount: { $lt: MAX_DELIVERY_BATCH_SIZE },
+        orderIds: { $ne: orderId },
+      },
+      {
+        $inc: { orderCount: 1 },
+        $push: { orderIds: orderId },
+        $set: { updatedAt: nowIso },
+      },
+      {
+        sort: { batchNumber: 1 },
+        new: true,
+        session: session || undefined,
+      }
+    ).lean();
+
+    let batchDoc: DeliveryBatch;
+    if (incremented) {
+      batchDoc = stripMongoDoc(
+        incremented as unknown as Record<string, unknown>
+      ) as unknown as DeliveryBatch;
+      if (batchDoc.orderCount >= MAX_DELIVERY_BATCH_SIZE && batchDoc.status !== 'FULL') {
+        await DeliveryBatchModel.updateOne(
+          { id: batchDoc.id, orderCount: { $gte: MAX_DELIVERY_BATCH_SIZE } },
+          { $set: { status: 'FULL', updatedAt: nowIso } },
+          { session: session || undefined }
+        );
+        batchDoc = { ...batchDoc, status: 'FULL' };
+      }
+    } else {
+      const latest = await DeliveryBatchModel.findOne({
+        campusId,
+        deliverySlotId: slot.id,
+      })
+        .sort({ batchNumber: -1 })
+        .session(session || null)
+        .lean();
+      const nextBatchNumber = (latest?.batchNumber || 0) + 1;
+      const slotSuffix = slot.id.startsWith(`slot-${campusId}-`)
+        ? slot.id.slice(`slot-${campusId}-`.length)
+        : slot.id;
+      const batchId = `batch-${campusId}-${slotSuffix}-${String(nextBatchNumber).padStart(2, '0')}`;
+      const newBatch: DeliveryBatch = {
+        id: batchId,
+        campusId,
+        deliverySlotId: slot.id,
+        deliverySlotLabel: slot.label,
+        batchNumber: nextBatchNumber,
+        maxCapacity: MAX_DELIVERY_BATCH_SIZE,
+        orderCount: 1,
+        orderIds: [orderId],
+        status: 'OPEN',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      await DeliveryBatchModel.create([{ ...newBatch, _id: batchId }], {
+        session: session || undefined,
+      });
+      batchDoc = newBatch;
+    }
+
+    const updatedSlot = await DeliverySlotModel.findOneAndUpdate(
+      { id: slot.id },
+      { $inc: { confirmedOrdersCount: 1 } },
+      { new: true, session: session || undefined }
+    ).lean();
+
+    return {
+      batch: batchDoc,
+      batchOrderCount: batchDoc.orderCount,
+      confirmedOrdersCount: updatedSlot?.confirmedOrdersCount ?? slot.confirmedOrdersCount + 1,
+    };
+  }
+
+  ensureLocalSlotsForCampus(campusId);
+  const batches = localStore.deliveryBatches || (localStore.deliveryBatches = []);
+  let target = batches
+    .filter(
+      (b) =>
+        b.campusId === campusId &&
+        b.deliverySlotId === slot.id &&
+        b.status === 'OPEN' &&
+        b.orderCount < MAX_DELIVERY_BATCH_SIZE &&
+        !b.orderIds.includes(orderId)
+    )
+    .sort((a, b) => a.batchNumber - b.batchNumber)[0];
+
+  if (target) {
+    target.orderIds.push(orderId);
+    target.orderCount = target.orderIds.length;
+    target.updatedAt = nowIso;
+    if (target.orderCount >= MAX_DELIVERY_BATCH_SIZE) {
+      target.status = 'FULL';
+    }
+  } else {
+    const sameKey = batches.filter((b) => b.campusId === campusId && b.deliverySlotId === slot.id);
+    const nextBatchNumber =
+      sameKey.reduce((max, b) => Math.max(max, b.batchNumber), 0) + 1;
+    const slotSuffix = slot.id.startsWith(`slot-${campusId}-`)
+      ? slot.id.slice(`slot-${campusId}-`.length)
+      : slot.id;
+    const batchId = `batch-${campusId}-${slotSuffix}-${String(nextBatchNumber).padStart(2, '0')}`;
+    target = {
+      id: batchId,
+      campusId,
+      deliverySlotId: slot.id,
+      deliverySlotLabel: slot.label,
+      batchNumber: nextBatchNumber,
+      maxCapacity: MAX_DELIVERY_BATCH_SIZE,
+      orderCount: 1,
+      orderIds: [orderId],
+      status: 'OPEN',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    batches.push(target);
+  }
+
+  const localSlot = (localStore.deliverySlots || []).find((s) => s.id === slot.id);
+  if (localSlot) {
+    localSlot.confirmedOrdersCount = (localSlot.confirmedOrdersCount || 0) + 1;
+  }
+
+  return {
+    batch: { ...target, orderIds: [...target.orderIds] },
+    batchOrderCount: target.orderCount,
+    confirmedOrdersCount: localSlot?.confirmedOrdersCount ?? slot.confirmedOrdersCount + 1,
+  };
+}
+
+async function releaseOrderFromBatchAtomic(params: {
+  orderId: string;
+  campusId: string;
+  deliverySlotId?: string;
+  batchId?: string;
+  session?: mongoose.ClientSession | null;
+}): Promise<void> {
+  const { orderId, campusId, deliverySlotId, batchId, session } = params;
+  if (!deliverySlotId && !batchId) return;
+  const nowIso = new Date().toISOString();
+
+  if (isMongoConnected()) {
+    let releasedSlotId = deliverySlotId;
+    if (batchId) {
+      const updatedBatch = await DeliveryBatchModel.findOneAndUpdate(
+        { id: batchId, orderIds: orderId },
+        {
+          $pull: { orderIds: orderId },
+          $inc: { orderCount: -1 },
+          $set: { updatedAt: nowIso },
+        },
+        { new: true, session: session || undefined }
+      ).lean();
+      if (updatedBatch) {
+        releasedSlotId = updatedBatch.deliverySlotId;
+        const clampedCount = Math.max(0, updatedBatch.orderCount);
+        if (
+          clampedCount !== updatedBatch.orderCount ||
+          (clampedCount < MAX_DELIVERY_BATCH_SIZE && updatedBatch.status === 'FULL')
+        ) {
+          await DeliveryBatchModel.updateOne(
+            { id: batchId },
+            {
+              $set: {
+                orderCount: clampedCount,
+                status: clampedCount >= MAX_DELIVERY_BATCH_SIZE ? 'FULL' : 'OPEN',
+                updatedAt: nowIso,
+              },
+            },
+            { session: session || undefined }
+          );
+        }
+        if (releasedSlotId) {
+          await DeliverySlotModel.updateOne(
+            { id: releasedSlotId, confirmedOrdersCount: { $gt: 0 } },
+            { $inc: { confirmedOrdersCount: -1 } },
+            { session: session || undefined }
+          );
+        }
+      }
+      return;
+    }
+    if (releasedSlotId) {
+      await DeliverySlotModel.updateOne(
+        { id: releasedSlotId, confirmedOrdersCount: { $gt: 0 } },
+        { $inc: { confirmedOrdersCount: -1 } },
+        { session: session || undefined }
+      );
+    }
+    return;
+  }
+
+  ensureLocalSlotsForCampus(campusId);
+  const batches = localStore.deliveryBatches || [];
+  const batch = batches.find(
+    (b) => (batchId ? b.id === batchId : b.deliverySlotId === deliverySlotId) && b.orderIds.includes(orderId)
+  );
+  if (batch) {
+    batch.orderIds = batch.orderIds.filter((id) => id !== orderId);
+    batch.orderCount = batch.orderIds.length;
+    batch.status = batch.orderCount >= MAX_DELIVERY_BATCH_SIZE ? 'FULL' : 'OPEN';
+    batch.updatedAt = nowIso;
+    const slot = (localStore.deliverySlots || []).find((s) => s.id === batch.deliverySlotId);
+    if (slot) {
+      slot.confirmedOrdersCount = Math.max(0, (slot.confirmedOrdersCount || 0) - 1);
+    }
+  }
+}
+
+export async function getCampusCraveSlotsAction(
+  actor: DemoUser | null,
+  campusId?: string
+): Promise<{
+  slots: DeliverySlot[];
+  batches: DeliveryBatch[];
+  pricing: CampusCravePricingConfig;
+}> {
+  const targetCampus =
+    actor && actor.role === 'STUDENT'
+      ? actor.campusId
+      : campusId || actor?.campusId || 'iit-madras';
+
+  if (isMongoConnected()) {
+    await ensureMongoSlotsForCampus(targetCampus);
+    const [slotDocs, batchDocs] = await Promise.all([
+      DeliverySlotModel.find({ campusId: targetCampus }).sort({ startHour: 1 }).lean(),
+      DeliveryBatchModel.find({ campusId: targetCampus })
+        .sort({ deliverySlotId: 1, batchNumber: 1 })
+        .lean(),
+    ]);
+    return {
+      slots: slotDocs.map(
+        (d) => stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as DeliverySlot
+      ),
+      batches: batchDocs.map((d) => {
+        const b = stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as DeliveryBatch;
+        return actor ? b : { ...b, orderIds: [] };
+      }),
+      pricing: getCampusCraveDeliveryPricing(),
+    };
+  }
+
+  ensureLocalSlotsForCampus(targetCampus);
+  const slots = (localStore.deliverySlots || [])
+    .filter((s) => s.campusId === targetCampus)
+    .sort((a, b) => a.startHour - b.startHour);
+  const batches = (localStore.deliveryBatches || [])
+    .filter((b) => b.campusId === targetCampus)
+    .sort((a, b) => a.batchNumber - b.batchNumber)
+    .map((b) => (actor ? structuredClone(b) : { ...structuredClone(b), orderIds: [] }));
+  return {
+    slots: structuredClone(slots),
+    batches,
+    pricing: getCampusCraveDeliveryPricing(),
+  };
+}
+
+export async function updateDeliverySlotStatusAction(
+  actor: DemoUser,
+  slotId: string,
+  patch: { isAvailable?: boolean; expiresAt?: string | null }
+): Promise<DeliverySlot> {
+  if (actor.role !== 'CAMPUS_ADMIN' && actor.role !== 'PLATFORM_ADMIN') {
+    throw new ApiError(403, 'Only administrators can update delivery slot availability.');
+  }
+
+  if (isMongoConnected()) {
+    const existing = await DeliverySlotModel.findOne({ id: slotId }).lean();
+    if (!existing) throw new ApiError(404, 'Delivery slot not found.');
+    if (actor.role === 'CAMPUS_ADMIN' && existing.campusId !== actor.campusId) {
+      throw new ApiError(403, 'Campus Admins can only manage slots for their assigned campus.');
+    }
+    const updateOps: Record<string, unknown> = {};
+    const unsetOps: Record<string, unknown> = {};
+    if (typeof patch.isAvailable === 'boolean') updateOps.isAvailable = patch.isAvailable;
+    if (patch.expiresAt === null) {
+      unsetOps.expiresAt = '';
+    } else if (typeof patch.expiresAt === 'string') {
+      updateOps.expiresAt = patch.expiresAt;
+    }
+    const updated = await DeliverySlotModel.findOneAndUpdate(
+      { id: slotId },
+      {
+        ...(Object.keys(updateOps).length > 0 ? { $set: updateOps } : {}),
+        ...(Object.keys(unsetOps).length > 0 ? { $unset: unsetOps } : {}),
+      },
+      { new: true }
+    ).lean();
+    if (!updated) throw new ApiError(404, 'Delivery slot not found.');
+    broadcastRealtimeEvent('crave:update', { campusId: existing.campusId, slotId });
+    return stripMongoDoc(updated as unknown as Record<string, unknown>) as unknown as DeliverySlot;
+  }
+
+  const slot = (localStore.deliverySlots || []).find((s) => s.id === slotId);
+  if (!slot) throw new ApiError(404, 'Delivery slot not found.');
+  if (actor.role === 'CAMPUS_ADMIN' && slot.campusId !== actor.campusId) {
+    throw new ApiError(403, 'Campus Admins can only manage slots for their assigned campus.');
+  }
+  if (typeof patch.isAvailable === 'boolean') slot.isAvailable = patch.isAvailable;
+  if (patch.expiresAt === null) {
+    delete slot.expiresAt;
+  } else if (typeof patch.expiresAt === 'string') {
+    slot.expiresAt = patch.expiresAt;
+  }
+  broadcastRealtimeEvent('crave:update', { campusId: slot.campusId, slotId });
+  return structuredClone(slot);
+}
+
 // ---------- PUBLIC CATALOG & ROLE-SCOPED WORKSPACE ----------
 
 export async function getPublicLandingCatalog(): Promise<EcosystemState> {
   if (isMongoConnected()) {
-    const [campuses, restaurants, menuItems, cravings, foodDrops, coupons, campaigns, posts, polls, reviews] =
-      await Promise.all([
-        CampusModel.find().lean(),
-        RestaurantModel.find({ approved: true }).lean(),
-        MenuItemModel.find().lean(),
-        CravingModel.find().sort({ createdAt: -1 }).lean(),
-        FoodDropModel.find().sort({ createdAt: -1 }).lean(),
-        CouponModel.find().lean(),
-        CampaignModel.find({ status: 'ACTIVE' }).lean(),
-        CommunityPostModel.find().sort({ createdAt: -1 }).lean(),
-        CommunityPollModel.find().sort({ createdAt: -1 }).lean(),
-        FoodReviewModel.find({ moderationStatus: 'VISIBLE' }).sort({ createdAt: -1 }).lean(),
-      ]);
+    const [
+      campuses,
+      restaurants,
+      menuItems,
+      cravings,
+      foodDrops,
+      coupons,
+      campaigns,
+      posts,
+      polls,
+      reviews,
+      deliverySlots,
+      deliveryBatches,
+    ] = await Promise.all([
+      CampusModel.find().lean(),
+      RestaurantModel.find({ approved: true }).lean(),
+      MenuItemModel.find().sort({ createdAt: -1, id: 1 }).lean(),
+      CravingModel.find().sort({ createdAt: -1 }).lean(),
+      FoodDropModel.find().sort({ createdAt: -1 }).lean(),
+      CouponModel.find().lean(),
+      CampaignModel.find({ status: 'ACTIVE' }).lean(),
+      CommunityPostModel.find().sort({ createdAt: -1 }).lean(),
+      CommunityPollModel.find().sort({ createdAt: -1 }).lean(),
+      FoodReviewModel.find({ moderationStatus: 'VISIBLE' }).sort({ createdAt: -1 }).lean(),
+      DeliverySlotModel.find().sort({ startHour: 1 }).lean(),
+      DeliveryBatchModel.find().sort({ deliverySlotId: 1, batchNumber: 1 }).lean(),
+    ]);
 
     return {
       campuses: campuses.map((d) => stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as Campus),
@@ -778,8 +1319,10 @@ export async function getPublicLandingCatalog(): Promise<EcosystemState> {
       restaurants: restaurants.map((d) =>
         stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as Restaurant
       ),
-      menuItems: menuItems.map((d) =>
-        stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as MenuItem
+      menuItems: sortMenuItemsConsistently(
+        menuItems.map((d) =>
+          stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as MenuItem
+        )
       ),
       cravings: cravings.map((d) => stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as Craving),
       foodDrops: foodDrops.map((d) => {
@@ -804,6 +1347,14 @@ export async function getPublicLandingCatalog(): Promise<EcosystemState> {
       reviews: reviews.map((d) =>
         stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as FoodReview
       ),
+      deliverySlots: deliverySlots.map((d) =>
+        stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as DeliverySlot
+      ),
+      deliveryBatches: deliveryBatches.map((d) => ({
+        ...(stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as DeliveryBatch),
+        orderIds: [],
+      })),
+      craveDeliveryPricing: getCampusCraveDeliveryPricing(),
     };
   }
 
@@ -823,6 +1374,12 @@ export async function getPublicLandingCatalog(): Promise<EcosystemState> {
     campaigns: structuredClone((localStore.campaigns || []).filter((c) => c.status === 'ACTIVE')),
     supportTickets: [],
     reviews: structuredClone((localStore.reviews || []).filter((r) => r.moderationStatus === 'VISIBLE')),
+    deliverySlots: structuredClone(localStore.deliverySlots || []),
+    deliveryBatches: (localStore.deliveryBatches || []).map((b) => ({
+      ...structuredClone(b),
+      orderIds: [],
+    })),
+    craveDeliveryPricing: getCampusCraveDeliveryPricing(),
   };
 }
 
@@ -849,11 +1406,13 @@ export async function getScopedWorkspaceState(
       campaigns,
       supportTickets,
       reviews,
+      deliverySlots,
+      deliveryBatches,
     ] = await Promise.all([
       CampusModel.find().lean(),
       UserModel.find().lean(),
       RestaurantModel.find().lean(),
-      MenuItemModel.find().lean(),
+      MenuItemModel.find().sort({ createdAt: -1, id: 1 }).lean(),
       CravingModel.find().sort({ createdAt: -1 }).lean(),
       FoodDropModel.find().sort({ createdAt: -1 }).lean(),
       OrderModel.find().sort({ createdAt: -1 }).lean(),
@@ -865,6 +1424,8 @@ export async function getScopedWorkspaceState(
       CampaignModel.find().sort({ createdAt: -1 }).lean(),
       SupportTicketModel.find().sort({ createdAt: -1 }).lean(),
       FoodReviewModel.find().sort({ createdAt: -1 }).lean(),
+      DeliverySlotModel.find().sort({ startHour: 1 }).lean(),
+      DeliveryBatchModel.find().sort({ deliverySlotId: 1, batchNumber: 1 }).lean(),
     ]);
 
     raw = {
@@ -875,8 +1436,10 @@ export async function getScopedWorkspaceState(
       restaurants: restaurants.map((d) =>
         stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as Restaurant
       ),
-      menuItems: menuItems.map((d) =>
-        stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as MenuItem
+      menuItems: sortMenuItemsConsistently(
+        menuItems.map((d) =>
+          stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as MenuItem
+        )
       ),
       cravings: cravings.map((d) => stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as Craving),
       foodDrops: foodDrops.map((d) => stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as FoodDrop),
@@ -902,6 +1465,12 @@ export async function getScopedWorkspaceState(
       ),
       reviews: reviews.map((d) =>
         stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as FoodReview
+      ),
+      deliverySlots: deliverySlots.map((d) =>
+        stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as DeliverySlot
+      ),
+      deliveryBatches: deliveryBatches.map((d) =>
+        stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as DeliveryBatch
       ),
     };
   } else {
@@ -963,6 +1532,14 @@ export async function getScopedWorkspaceState(
       ? await getAuditLogsForActor(user)
       : [];
 
+  const scopedSlots = (raw.deliverySlots || []).filter((s) =>
+    user.role === 'PLATFORM_ADMIN' ? true : s.campusId === user.campusId
+  );
+
+  const scopedBatches = (raw.deliveryBatches || []).filter((b) =>
+    user.role === 'PLATFORM_ADMIN' ? true : b.campusId === user.campusId
+  );
+
   return {
     ...raw,
     users: scopedUsers,
@@ -973,6 +1550,9 @@ export async function getScopedWorkspaceState(
     supportTickets: scopedTickets,
     reviews: scopedReviews,
     auditLogs,
+    deliverySlots: scopedSlots,
+    deliveryBatches: scopedBatches,
+    craveDeliveryPricing: getCampusCraveDeliveryPricing(),
   };
 }
 
@@ -987,6 +1567,8 @@ export async function createOrdersFromCart(
     couponCode?: string;
     paymentMethod?: 'UPI_DEMO' | 'STUDENT_WALLET' | 'PAY_AT_PICKUP';
     campusId?: string;
+    campusCraveCoordinated?: boolean;
+    deliverySlotId?: string;
   }
 ): Promise<Order[]> {
   if (!Array.isArray(input.items) || input.items.length === 0) {
@@ -997,11 +1579,24 @@ export async function createOrdersFromCart(
     throw new ApiError(403, 'Students can only place orders for their assigned active campus.');
   }
 
-  const lockKey = input.couponCode?.trim()
+  const isCoordinatedCraveDelivery = Boolean(input.campusCraveCoordinated || input.deliverySlotId);
+  if (isCoordinatedCraveDelivery && !input.deliverySlotId?.trim()) {
+    throw new ApiError(400, 'Please select a delivery slot for Campus Crave coordinated delivery.');
+  }
+
+  const pricing = getCampusCraveDeliveryPricing();
+  const lockKey = isCoordinatedCraveDelivery
+    ? `batch:${campusId}:${input.deliverySlotId!.trim()}`
+    : input.couponCode?.trim()
     ? `coupon:${input.couponCode.trim().toUpperCase()}`
     : `checkout:${user.id}`;
 
   return withEntityLock(lockKey, async () => {
+    const resolvedSlot = isCoordinatedCraveDelivery
+      ? await resolveValidDeliverySlot(campusId, input.deliverySlotId!)
+      : null;
+    const campusName = await resolveCampusName(campusId);
+
     const catalogItems: MenuItem[] = isMongoConnected()
       ? ((await MenuItemModel.find({
           id: { $in: input.items.map((i) => i.menuItemId) },
@@ -1034,7 +1629,6 @@ export async function createOrdersFromCart(
       if (rest && !rest.approved && user.role !== 'PLATFORM_ADMIN') {
         throw new ApiError(400, `${dbItem.restaurantName} is not currently approved for orders.`);
       }
-      // Server-authoritative addon price calculation
       const requestedAddonIds = Array.isArray(entry.selectedAddonIds) ? entry.selectedAddonIds : [];
       const matchedAddons = (dbItem.addons || []).filter((a) => requestedAddonIds.includes(a.id));
       const addonTotal = matchedAddons.reduce((s, a) => s + a.price, 0);
@@ -1079,6 +1673,7 @@ export async function createOrdersFromCart(
     let totalDiscountGiven = 0;
     const preparedOrders: Order[] = [];
 
+    let orderIdx = 0;
     for (const [restaurantId, group] of grouped.entries()) {
       const subtotal = group.items.reduce((s, e) => s + e.unitPrice * e.qty, 0);
       let discount = 0;
@@ -1100,15 +1695,19 @@ export async function createOrdersFromCart(
         }
       }
 
-      const totalAmount = Math.max(0, subtotal - discount);
+      const regularDeliveryFee = isCoordinatedCraveDelivery && orderIdx === 0 ? pricing.regularDeliveryFee : 0;
+      const deliveryFee = isCoordinatedCraveDelivery && orderIdx === 0 ? pricing.campusCraveDeliveryFee : 0;
+      const deliverySavings = isCoordinatedCraveDelivery && orderIdx === 0 ? pricing.potentialSavings : 0;
+      const totalAmount = Math.max(0, subtotal - discount) + deliveryFee;
       totalDiscountGiven += discount;
-      const orderId = `ord-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const orderId = `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const nowIso = new Date().toISOString();
       preparedOrders.push({
         id: orderId,
         userId: user.id,
         userName: user.name,
         campusId,
+        campusName,
         restaurantId,
         restaurantName: group.restaurantName,
         items: group.items.map((e) => ({
@@ -1122,10 +1721,17 @@ export async function createOrdersFromCart(
         })),
         subtotal,
         discount,
+        regularDeliveryFee: isCoordinatedCraveDelivery ? regularDeliveryFee : undefined,
+        deliveryFee: isCoordinatedCraveDelivery ? deliveryFee : undefined,
+        deliverySavings: isCoordinatedCraveDelivery ? deliverySavings : undefined,
         totalAmount,
         couponCode: discount > 0 ? coupon?.code : undefined,
         fulfilmentType: input.fulfilmentType,
         deliveryAddress: input.deliveryAddress.trim() || 'Campus Gate Pickup',
+        deliverySlotId: resolvedSlot?.id,
+        deliverySlotLabel: resolvedSlot?.label,
+        estimatedDeliveryWindow: resolvedSlot?.label,
+        campusCraveCoordinated: isCoordinatedCraveDelivery,
         paymentMethod: input.paymentMethod || 'UPI_DEMO',
         paymentStatus: 'SIMULATED_PAID',
         status: 'PLACED',
@@ -1133,6 +1739,7 @@ export async function createOrdersFromCart(
         createdAt: nowIso,
         dayLabel: new Date().toLocaleDateString('en-IN', { weekday: 'short' }),
       });
+      orderIdx += 1;
     }
 
     if (coupon && !couponAppliedOnce) {
@@ -1157,6 +1764,18 @@ export async function createOrdersFromCart(
           }
         }
         for (const order of preparedOrders) {
+          if (resolvedSlot) {
+            const batchResult = await assignOrderToBatchAtomic({
+              orderId: order.id,
+              campusId,
+              slot: resolvedSlot,
+              session,
+            });
+            order.batchId = batchResult.batch.id;
+            order.batchNumber = batchResult.batch.batchNumber;
+            order.batchOrderCount = batchResult.batchOrderCount;
+            order.batchMaxCapacity = batchResult.batch.maxCapacity;
+          }
           await OrderModel.create([{ ...order, _id: order.id }], { session: session || undefined });
           await PaymentModel.create(
             [
@@ -1185,8 +1804,8 @@ export async function createOrdersFromCart(
         await RewardLedgerModel.create(
           [
             {
-              _id: `rew-${Date.now()}`,
-              id: `rew-${Date.now()}`,
+              _id: `rew-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              id: `rew-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
               userId: user.id,
               delta: earnedPts,
               type: 'EARNED',
@@ -1206,6 +1825,17 @@ export async function createOrdersFromCart(
         localC.usedCount += 1;
       }
       for (const order of preparedOrders) {
+        if (resolvedSlot) {
+          const batchResult = await assignOrderToBatchAtomic({
+            orderId: order.id,
+            campusId,
+            slot: resolvedSlot,
+          });
+          order.batchId = batchResult.batch.id;
+          order.batchNumber = batchResult.batch.batchNumber;
+          order.batchOrderCount = batchResult.batchOrderCount;
+          order.batchMaxCapacity = batchResult.batch.maxCapacity;
+        }
         localStore.orders.unshift(order);
         createdOrders.push(order);
       }
@@ -1216,13 +1846,60 @@ export async function createOrdersFromCart(
     await addNotificationRecord({
       userId: user.id,
       campusId,
-      title: 'Order Confirmed (Demo)',
-      message: `${createdOrders.map((o) => o.restaurantName).join(', ')} received your order. +${earnedPts} pts earned${totalDiscountGiven > 0 ? ` · Saved ₹${totalDiscountGiven}` : ''}.`,
+      title: isCoordinatedCraveDelivery
+        ? `Campus Crave Slot Confirmed (${resolvedSlot?.label})`
+        : 'Order Confirmed (Demo)',
+      message: `${createdOrders.map((o) => o.restaurantName).join(', ')} received your order.${createdOrders[0]?.batchId ? ` Batch #${createdOrders[0].batchNumber} (${createdOrders[0].batchOrderCount}/10)` : ''} +${earnedPts} pts earned${totalDiscountGiven > 0 ? ` · Saved ₹${totalDiscountGiven}` : ''}.`,
     });
 
     broadcastRealtimeEvent('order:update', { campusId, userId: user.id });
+    if (isCoordinatedCraveDelivery) {
+      broadcastRealtimeEvent('crave:update', { campusId, slotId: resolvedSlot?.id });
+    }
     return createdOrders;
   });
+}
+
+export async function getMyOrdersAction(actor: DemoUser): Promise<Order[]> {
+  if (isMongoConnected()) {
+    const docs = await OrderModel.find({ userId: actor.id })
+      .sort({ createdAt: -1 })
+      .lean();
+    return docs.map(
+      (d) => stripMongoDoc(d as unknown as Record<string, unknown>) as unknown as Order
+    );
+  }
+  return structuredClone(
+    localStore.orders
+      .filter((o) => o.userId === actor.id)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+  );
+}
+
+export async function getOrderByIdForActorAction(
+  actor: DemoUser,
+  orderId: string
+): Promise<Order> {
+  const doc = isMongoConnected()
+    ? await OrderModel.findOne({ id: orderId }).lean()
+    : localStore.orders.find((o) => o.id === orderId) || null;
+  if (!doc) throw new ApiError(404, 'Order not found.');
+  const order = stripMongoDoc(doc as unknown as Record<string, unknown>) as unknown as Order;
+
+  if (actor.role === 'STUDENT' && order.userId !== actor.id) {
+    throw new ApiError(403, 'You can only access your own orders.');
+  }
+  if (
+    actor.role === 'RESTAURANT_PARTNER' &&
+    order.restaurantId !== actor.restaurantId &&
+    order.userId !== actor.id
+  ) {
+    throw new ApiError(403, 'You can only access orders belonging to your kitchen.');
+  }
+  if (actor.role === 'CAMPUS_ADMIN' && order.campusId !== actor.campusId) {
+    throw new ApiError(403, 'Campus Admins can only inspect orders within their assigned campus.');
+  }
+  return order;
 }
 
 export async function updateOrderStatusAction(
@@ -1287,23 +1964,48 @@ export async function cancelOwnOrderAction(actor: DemoUser, orderId: string): Pr
     if (existing.status === 'DELIVERED' || existing.status === 'CANCELLED') {
       throw new ApiError(400, `Cannot cancel an order that is already ${existing.status}.`);
     }
-    const updated = await OrderModel.findOneAndUpdate(
-      { id: orderId },
-      { $set: { status: 'CANCELLED', paymentStatus: 'SIMULATED_REFUNDED' } },
-      { new: true }
-    ).lean();
-    await PaymentModel.updateMany(
-      { referenceId: orderId },
-      { $set: { status: 'SIMULATED_REFUNDED' } }
-    );
-    const out = stripMongoDoc(updated as unknown as Record<string, unknown>) as unknown as Order;
+
+    const doCancel = async () =>
+      runInMongoTransaction(async (session) => {
+        const updated = await OrderModel.findOneAndUpdate(
+          { id: orderId, status: { $nin: ['DELIVERED', 'CANCELLED'] } },
+          { $set: { status: 'CANCELLED', paymentStatus: 'SIMULATED_REFUNDED' } },
+          { new: true, session: session || undefined }
+        ).lean();
+        if (!updated) {
+          throw new ApiError(409, 'Order was already delivered or cancelled.');
+        }
+        await PaymentModel.updateMany(
+          { referenceId: orderId },
+          { $set: { status: 'SIMULATED_REFUNDED' } },
+          { session: session || undefined }
+        );
+        if (updated.batchId || updated.deliverySlotId) {
+          await releaseOrderFromBatchAtomic({
+            orderId: updated.id,
+            campusId: updated.campusId,
+            deliverySlotId: updated.deliverySlotId,
+            batchId: updated.batchId,
+            session,
+          });
+        }
+        return stripMongoDoc(updated as unknown as Record<string, unknown>) as unknown as Order;
+      });
+
+    const out = existing.deliverySlotId
+      ? await withEntityLock(`batch:${existing.campusId}:${existing.deliverySlotId}`, doCancel)
+      : await doCancel();
+
     await addNotificationRecord({
       userId: out.userId,
       campusId: out.campusId,
       title: 'Order Cancelled · Simulated Refund Processed',
-      message: `₹${out.totalAmount} from ${out.restaurantName} marked SIMULATED_REFUNDED.`,
+      message: `₹${out.totalAmount} from ${out.restaurantName} marked SIMULATED_REFUNDED.${out.batchId ? ` Slot & batch capacity released.` : ''}`,
     });
     broadcastRealtimeEvent('order:update', { campusId: out.campusId, orderId });
+    if (out.deliverySlotId) {
+      broadcastRealtimeEvent('crave:update', { campusId: out.campusId, slotId: out.deliverySlotId });
+    }
     return out;
   }
 
@@ -1315,8 +2017,21 @@ export async function cancelOwnOrderAction(actor: DemoUser, orderId: string): Pr
   if (order.status === 'DELIVERED' || order.status === 'CANCELLED') {
     throw new ApiError(400, `Cannot cancel an order that is already ${order.status}.`);
   }
-  order.status = 'CANCELLED';
-  order.paymentStatus = 'SIMULATED_REFUNDED';
+  if (order.deliverySlotId || order.batchId) {
+    await withEntityLock(`batch:${order.campusId}:${order.deliverySlotId || order.batchId}`, async () => {
+      order.status = 'CANCELLED';
+      order.paymentStatus = 'SIMULATED_REFUNDED';
+      await releaseOrderFromBatchAtomic({
+        orderId: order.id,
+        campusId: order.campusId,
+        deliverySlotId: order.deliverySlotId,
+        batchId: order.batchId,
+      });
+    });
+  } else {
+    order.status = 'CANCELLED';
+    order.paymentStatus = 'SIMULATED_REFUNDED';
+  }
   await addNotificationRecord({
     userId: order.userId,
     campusId: order.campusId,
@@ -1324,6 +2039,9 @@ export async function cancelOwnOrderAction(actor: DemoUser, orderId: string): Pr
     message: `₹${order.totalAmount} from ${order.restaurantName} marked SIMULATED_REFUNDED.`,
   });
   broadcastRealtimeEvent('order:update', { campusId: order.campusId, orderId });
+  if (order.deliverySlotId) {
+    broadcastRealtimeEvent('crave:update', { campusId: order.campusId, slotId: order.deliverySlotId });
+  }
   return order;
 }
 
@@ -1534,161 +2252,207 @@ export async function createFoodDropAction(
 export async function confirmFoodDropAtomicAction(
   user: DemoUser,
   dropId: string,
-  quantity = 1
-): Promise<{ drop: FoodDrop; justActivated: boolean }> {
+  quantity = 1,
+  deliverySlotId?: string
+): Promise<{ drop: FoodDrop; justActivated: boolean; order: Order }> {
   return withEntityLock(`drop:${dropId}`, async () => {
     const qty = Math.max(1, Math.min(4, Math.round(quantity)));
     const nowIso = new Date().toISOString();
+    const pricing = getCampusCraveDeliveryPricing();
 
     if (isMongoConnected()) {
-      const result = await runInMongoTransaction(async (session) => {
-        const existing = await FoodDropModel.findOne({ id: dropId })
-          .session(session || null)
-          .lean();
-        if (!existing) throw new ApiError(404, 'Food Drop offer not found.');
-        if (existing.campusId !== user.campusId && user.role === 'STUDENT') {
-          throw new ApiError(403, 'You can only confirm offers for your active campus.');
-        }
-        if (existing.status === 'COMPLETED' || existing.status === 'CANCELLED_REFUNDED') {
-          throw new ApiError(400, `Food Drop is already closed (${existing.status}).`);
-        }
-        if (new Date(existing.expiresAt) <= new Date()) {
-          throw new ApiError(400, 'This Food Drop offer has expired.');
-        }
-        if (existing.confirmations.some((c) => c.userId === user.id)) {
-          throw new ApiError(409, 'You have already confirmed a slot in this Food Drop.');
-        }
-        const maxCap = existing.maxQuantity || 100;
-        if (existing.confirmedCount + qty > maxCap) {
-          throw new ApiError(400, `Only ${Math.max(0, maxCap - existing.confirmedCount)} slots remaining.`);
-        }
+      const preCheck = await FoodDropModel.findOne({ id: dropId }).lean();
+      if (!preCheck) throw new ApiError(404, 'Food Drop offer not found.');
 
-        const totalAmount = existing.offerPrice * qty;
-        const willActivate = existing.confirmedCount + qty >= existing.minOrders;
-        const wasOpen = existing.status === 'OPEN';
-        const nextStatus = willActivate ? 'ACTIVATED' : existing.status;
+      const batchKey = deliverySlotId?.trim()
+        ? `batch:${preCheck.campusId}:${deliverySlotId.trim()}`
+        : `batch:${preCheck.campusId}:auto`;
 
-        const updated = await FoodDropModel.findOneAndUpdate(
-          {
-            id: dropId,
-            status: { $in: ['OPEN', 'ACTIVATED'] },
-            'confirmations.userId': { $ne: user.id },
-            $expr: { $lte: [{ $add: ['$confirmedCount', qty] }, maxCap] },
-          },
-          {
-            $inc: { confirmedCount: qty },
-            $set: {
-              status: nextStatus,
-              ...(wasOpen && willActivate ? { prepStage: 'PREPARING' } : {}),
+      const result = await withEntityLock(batchKey, () =>
+        runInMongoTransaction(async (session) => {
+          const existing = await FoodDropModel.findOne({ id: dropId })
+            .session(session || null)
+            .lean();
+          if (!existing) throw new ApiError(404, 'Food Drop offer not found.');
+          if (existing.campusId !== user.campusId && user.role === 'STUDENT') {
+            throw new ApiError(403, 'You can only confirm offers for your active campus.');
+          }
+          if (existing.status === 'COMPLETED' || existing.status === 'CANCELLED_REFUNDED') {
+            throw new ApiError(400, `Food Drop is already closed (${existing.status}).`);
+          }
+          if (new Date(existing.expiresAt) <= new Date()) {
+            throw new ApiError(400, 'This Food Drop offer has expired.');
+          }
+          if (existing.confirmations.some((c) => c.userId === user.id)) {
+            throw new ApiError(409, 'You have already confirmed a slot in this Food Drop.');
+          }
+          const maxCap = existing.maxQuantity || 100;
+          if (existing.confirmedCount + qty > maxCap) {
+            throw new ApiError(400, `Only ${Math.max(0, maxCap - existing.confirmedCount)} slots remaining.`);
+          }
+
+          const resolvedSlot = deliverySlotId?.trim()
+            ? await resolveValidDeliverySlot(existing.campusId, deliverySlotId.trim(), session)
+            : await pickFirstAvailableSlotIfPresent(existing.campusId, session);
+          const campusName = await resolveCampusName(existing.campusId, session);
+
+          const isCoordinatedDelivery = existing.fulfilmentType === 'HOSTEL_DROP';
+          const regularDeliveryFee = isCoordinatedDelivery ? pricing.regularDeliveryFee : 0;
+          const deliveryFee = isCoordinatedDelivery ? pricing.campusCraveDeliveryFee : 0;
+          const deliverySavings = isCoordinatedDelivery ? pricing.potentialSavings : 0;
+          const itemSubtotal = existing.offerPrice * qty;
+          const totalAmount = itemSubtotal + deliveryFee;
+
+          const willActivate = existing.confirmedCount + qty >= existing.minOrders;
+          const wasOpen = existing.status === 'OPEN';
+          const nextStatus = willActivate ? 'ACTIVATED' : existing.status;
+
+          const orderId = `ord-drop-${Date.now()}-${user.id.slice(-4)}`;
+          const batchResult = resolvedSlot
+            ? await assignOrderToBatchAtomic({
+                orderId,
+                campusId: existing.campusId,
+                slot: resolvedSlot,
+                session,
+              })
+            : null;
+
+          const updated = await FoodDropModel.findOneAndUpdate(
+            {
+              id: dropId,
+              status: { $in: ['OPEN', 'ACTIVATED'] },
+              'confirmations.userId': { $ne: user.id },
+              $expr: { $lte: [{ $add: ['$confirmedCount', qty] }, maxCap] },
             },
-            $push: {
-              confirmations: {
-                id: `conf-${Date.now()}`,
-                userId: user.id,
-                userName: user.name,
-                quantity: qty,
-                totalAmount,
-                paymentStatus: willActivate ? 'SIMULATED_CAPTURED' : 'SIMULATED_HELD',
-                confirmedAt: nowIso,
+            {
+              $inc: { confirmedCount: qty },
+              $set: {
+                status: nextStatus,
+                ...(wasOpen && willActivate ? { prepStage: 'PREPARING' } : {}),
+              },
+              $push: {
+                confirmations: {
+                  id: `conf-${Date.now()}`,
+                  userId: user.id,
+                  userName: user.name,
+                  quantity: qty,
+                  totalAmount,
+                  paymentStatus: willActivate ? 'SIMULATED_CAPTURED' : 'SIMULATED_HELD',
+                  confirmedAt: nowIso,
+                  deliverySlotId: resolvedSlot?.id,
+                  deliverySlotLabel: resolvedSlot?.label,
+                  batchId: batchResult?.batch.id,
+                  orderId,
+                },
               },
             },
-          },
-          { new: true, session: session || undefined }
-        ).lean();
+            { new: true, session: session || undefined }
+          ).lean();
 
-        if (!updated) {
-          throw new ApiError(409, 'Could not confirm slot (already confirmed, full, or closed).');
-        }
+          if (!updated) {
+            throw new ApiError(409, 'Could not confirm slot (already confirmed, full, or closed).');
+          }
 
-        const justActivated = wasOpen && updated.status === 'ACTIVATED';
-        if (justActivated) {
-          await FoodDropModel.updateOne(
-            { id: dropId },
-            { $set: { 'confirmations.$[].paymentStatus': 'SIMULATED_CAPTURED' } },
+          const justActivated = wasOpen && updated.status === 'ACTIVATED';
+          if (justActivated) {
+            await FoodDropModel.updateOne(
+              { id: dropId },
+              { $set: { 'confirmations.$[].paymentStatus': 'SIMULATED_CAPTURED' } },
+              { session: session || undefined }
+            );
+            await PaymentModel.updateMany(
+              { referenceId: dropId },
+              { $set: { status: 'SIMULATED_CAPTURED' } },
+              { session: session || undefined }
+            );
+          }
+
+          await PaymentModel.create(
+            [
+              {
+                _id: `pay-drop-${dropId}-${user.id}`,
+                id: `pay-drop-${dropId}-${user.id}`,
+                referenceType: 'FOOD_DROP',
+                referenceId: dropId,
+                userId: user.id,
+                campusId: existing.campusId,
+                amount: totalAmount,
+                paymentMethod: 'STUDENT_WALLET',
+                status: updated.status === 'ACTIVATED' ? 'SIMULATED_CAPTURED' : 'SIMULATED_HELD',
+                createdAt: nowIso,
+              },
+            ],
             { session: session || undefined }
           );
-          await PaymentModel.updateMany(
-            { referenceId: dropId },
-            { $set: { status: 'SIMULATED_CAPTURED' } },
+
+          const discount = Math.max(0, (existing.originalPrice - existing.offerPrice) * qty);
+          const createdOrder: Order = {
+            id: orderId,
+            userId: user.id,
+            userName: user.name,
+            campusId: existing.campusId,
+            campusName,
+            restaurantId: existing.restaurantId,
+            restaurantName: existing.restaurantName,
+            items: [
+              {
+                menuItemId: dropId,
+                name: existing.dishName,
+                price: existing.offerPrice,
+                quantity: qty,
+                isVeg: true,
+                category: 'Campus Crave Drop',
+              },
+            ],
+            subtotal: existing.originalPrice * qty,
+            discount,
+            regularDeliveryFee: isCoordinatedDelivery ? regularDeliveryFee : undefined,
+            deliveryFee: isCoordinatedDelivery ? deliveryFee : undefined,
+            deliverySavings: isCoordinatedDelivery ? deliverySavings : undefined,
+            totalAmount,
+            fulfilmentType: existing.fulfilmentType === 'HOSTEL_DROP' ? 'DELIVERY' : 'PICKUP',
+            deliveryAddress: existing.pickupPoint,
+            deliverySlotId: resolvedSlot?.id,
+            deliverySlotLabel: resolvedSlot?.label,
+            estimatedDeliveryWindow: resolvedSlot?.label,
+            batchId: batchResult?.batch.id,
+            batchNumber: batchResult?.batch.batchNumber,
+            batchOrderCount: batchResult?.batchOrderCount,
+            batchMaxCapacity: batchResult?.batch.maxCapacity,
+            campusCraveCoordinated: isCoordinatedDelivery,
+            paymentMethod: 'STUDENT_WALLET',
+            paymentStatus: updated.status === 'ACTIVATED' ? 'SIMULATED_PAID' : 'SIMULATED_HELD',
+            linkedDropId: dropId,
+            status: updated.status === 'ACTIVATED' ? 'PREPARING' : 'PLACED',
+            isSimulatedDemo: true,
+            createdAt: nowIso,
+            dayLabel: new Date().toLocaleDateString('en-IN', { weekday: 'short' }),
+          };
+
+          await OrderModel.create([{ ...createdOrder, _id: orderId }], {
+            session: session || undefined,
+          });
+
+          if (justActivated) {
+            await OrderModel.updateMany(
+              { linkedDropId: dropId },
+              { $set: { status: 'PREPARING', paymentStatus: 'SIMULATED_PAID' } },
+              { session: session || undefined }
+            );
+          }
+
+          await UserModel.updateOne(
+            { id: user.id },
+            { $inc: { rewardPoints: 35 } },
             { session: session || undefined }
           );
-        }
-
-        await PaymentModel.create(
-          [
-            {
-              _id: `pay-drop-${dropId}-${user.id}`,
-              id: `pay-drop-${dropId}-${user.id}`,
-              referenceType: 'FOOD_DROP',
-              referenceId: dropId,
-              userId: user.id,
-              campusId: existing.campusId,
-              amount: totalAmount,
-              paymentMethod: 'STUDENT_WALLET',
-              status: updated.status === 'ACTIVATED' ? 'SIMULATED_CAPTURED' : 'SIMULATED_HELD',
-              createdAt: nowIso,
-            },
-          ],
-          { session: session || undefined }
-        );
-
-        const discount = Math.max(0, (existing.originalPrice - existing.offerPrice) * qty);
-        await OrderModel.create(
-          [
-            {
-              _id: `ord-drop-${Date.now()}-${user.id.slice(-4)}`,
-              id: `ord-drop-${Date.now()}-${user.id.slice(-4)}`,
-              userId: user.id,
-              userName: user.name,
-              campusId: existing.campusId,
-              restaurantId: existing.restaurantId,
-              restaurantName: existing.restaurantName,
-              items: [
-                {
-                  menuItemId: dropId,
-                  name: existing.dishName,
-                  price: existing.offerPrice,
-                  quantity: qty,
-                  isVeg: true,
-                  category: 'Campus Crave Drop',
-                },
-              ],
-              subtotal: existing.originalPrice * qty,
-              discount,
-              totalAmount,
-              fulfilmentType: 'PICKUP',
-              deliveryAddress: existing.pickupPoint,
-              paymentMethod: 'STUDENT_WALLET',
-              paymentStatus: updated.status === 'ACTIVATED' ? 'SIMULATED_PAID' : 'SIMULATED_HELD',
-              linkedDropId: dropId,
-              status: updated.status === 'ACTIVATED' ? 'PREPARING' : 'PLACED',
-              isSimulatedDemo: true,
-              createdAt: nowIso,
-              dayLabel: new Date().toLocaleDateString('en-IN', { weekday: 'short' }),
-            },
-          ],
-          { session: session || undefined }
-        );
-
-        if (justActivated) {
-          await OrderModel.updateMany(
-            { linkedDropId: dropId },
-            { $set: { status: 'PREPARING', paymentStatus: 'SIMULATED_PAID' } },
-            { session: session || undefined }
-          );
-        }
-
-        await UserModel.updateOne(
-          { id: user.id },
-          { $inc: { rewardPoints: 35 } },
-          { session: session || undefined }
-        );
-        const finalDoc = await FoodDropModel.findOne({ id: dropId })
-          .session(session || null)
-          .lean();
-        const out = stripMongoDoc(finalDoc as unknown as Record<string, unknown>) as unknown as FoodDrop;
-        return { drop: out, justActivated, campusId: existing.campusId, existing };
-      });
+          const finalDoc = await FoodDropModel.findOne({ id: dropId })
+            .session(session || null)
+            .lean();
+          const out = stripMongoDoc(finalDoc as unknown as Record<string, unknown>) as unknown as FoodDrop;
+          return { drop: out, justActivated, campusId: existing.campusId, existing, order: createdOrder };
+        })
+      );
 
       if (result.justActivated) {
         await addNotificationRecord({
@@ -1699,7 +2463,7 @@ export async function confirmFoodDropAtomicAction(
         });
       }
       broadcastRealtimeEvent('crave:update', { campusId: result.drop.campusId, dropId });
-      return { drop: result.drop, justActivated: result.justActivated };
+      return { drop: result.drop, justActivated: result.justActivated, order: result.order };
     }
 
     // Persistent Local Demo atomic path (serialized by withEntityLock)
@@ -1722,7 +2486,27 @@ export async function confirmFoodDropAtomicAction(
       throw new ApiError(400, 'Food Drop max batch capacity reached.');
     }
 
-    const totalAmount = drop.offerPrice * qty;
+    const resolvedSlot = deliverySlotId?.trim()
+      ? await resolveValidDeliverySlot(drop.campusId, deliverySlotId.trim())
+      : await pickFirstAvailableSlotIfPresent(drop.campusId);
+    const campusName = await resolveCampusName(drop.campusId);
+
+    const isCoordinatedDelivery = drop.fulfilmentType === 'HOSTEL_DROP';
+    const regularDeliveryFee = isCoordinatedDelivery ? pricing.regularDeliveryFee : 0;
+    const deliveryFee = isCoordinatedDelivery ? pricing.campusCraveDeliveryFee : 0;
+    const deliverySavings = isCoordinatedDelivery ? pricing.potentialSavings : 0;
+    const itemSubtotal = drop.offerPrice * qty;
+    const totalAmount = itemSubtotal + deliveryFee;
+
+    const orderId = `ord-drop-${Date.now()}-${user.id.slice(-4)}`;
+    const batchResult = resolvedSlot
+      ? await assignOrderToBatchAtomic({
+          orderId,
+          campusId: drop.campusId,
+          slot: resolvedSlot,
+        })
+      : null;
+
     drop.confirmedCount += qty;
     const wasOpen = drop.status === 'OPEN';
     const justActivated = wasOpen && drop.confirmedCount >= drop.minOrders;
@@ -1742,14 +2526,19 @@ export async function confirmFoodDropAtomicAction(
       totalAmount,
       paymentStatus: drop.status === 'ACTIVATED' ? 'SIMULATED_CAPTURED' : 'SIMULATED_HELD',
       confirmedAt: nowIso,
+      deliverySlotId: resolvedSlot?.id,
+      deliverySlotLabel: resolvedSlot?.label,
+      batchId: batchResult?.batch.id,
+      orderId,
     });
 
     const discount = Math.max(0, (drop.originalPrice - drop.offerPrice) * qty);
-    localStore.orders.unshift({
-      id: `ord-drop-${Date.now()}-${user.id.slice(-4)}`,
+    const createdOrder: Order = {
+      id: orderId,
       userId: user.id,
       userName: user.name,
       campusId: drop.campusId,
+      campusName,
       restaurantId: drop.restaurantId,
       restaurantName: drop.restaurantName,
       items: [
@@ -1764,9 +2553,20 @@ export async function confirmFoodDropAtomicAction(
       ],
       subtotal: drop.originalPrice * qty,
       discount,
+      regularDeliveryFee: isCoordinatedDelivery ? regularDeliveryFee : undefined,
+      deliveryFee: isCoordinatedDelivery ? deliveryFee : undefined,
+      deliverySavings: isCoordinatedDelivery ? deliverySavings : undefined,
       totalAmount,
-      fulfilmentType: 'PICKUP',
+      fulfilmentType: drop.fulfilmentType === 'HOSTEL_DROP' ? 'DELIVERY' : 'PICKUP',
       deliveryAddress: drop.pickupPoint,
+      deliverySlotId: resolvedSlot?.id,
+      deliverySlotLabel: resolvedSlot?.label,
+      estimatedDeliveryWindow: resolvedSlot?.label,
+      batchId: batchResult?.batch.id,
+      batchNumber: batchResult?.batch.batchNumber,
+      batchOrderCount: batchResult?.batchOrderCount,
+      batchMaxCapacity: batchResult?.batch.maxCapacity,
+      campusCraveCoordinated: isCoordinatedDelivery,
       paymentMethod: 'STUDENT_WALLET',
       paymentStatus: drop.status === 'ACTIVATED' ? 'SIMULATED_PAID' : 'SIMULATED_HELD',
       linkedDropId: drop.id,
@@ -1774,7 +2574,8 @@ export async function confirmFoodDropAtomicAction(
       isSimulatedDemo: true,
       createdAt: nowIso,
       dayLabel: new Date().toLocaleDateString('en-IN', { weekday: 'short' }),
-    });
+    };
+    localStore.orders.unshift(createdOrder);
 
     if (justActivated) {
       for (const o of localStore.orders) {
@@ -1794,7 +2595,7 @@ export async function confirmFoodDropAtomicAction(
     if (u) u.rewardPoints += 35;
 
     broadcastRealtimeEvent('crave:update', { campusId: drop.campusId, dropId });
-    return { drop, justActivated };
+    return { drop, justActivated, order: createdOrder };
   });
 }
 
@@ -1809,6 +2610,13 @@ export async function expireFoodDropAtomicAction(dropId: string): Promise<FoodDr
         if (existing.status !== 'OPEN') {
           throw new ApiError(400, `Only OPEN Food Drops can expire without reaching threshold.`);
         }
+
+        const linkedOrders = await OrderModel.find({
+          linkedDropId: dropId,
+          status: { $ne: 'CANCELLED' },
+        })
+          .session(session || null)
+          .lean();
 
         const updated = await FoodDropModel.findOneAndUpdate(
           { id: dropId, status: 'OPEN' },
@@ -1834,6 +2642,18 @@ export async function expireFoodDropAtomicAction(dropId: string): Promise<FoodDr
             { session: session || undefined }
           ),
         ]);
+
+        for (const o of linkedOrders) {
+          if (o.batchId || o.deliverySlotId) {
+            await releaseOrderFromBatchAtomic({
+              orderId: o.id,
+              campusId: o.campusId,
+              deliverySlotId: o.deliverySlotId,
+              batchId: o.batchId,
+              session,
+            });
+          }
+        }
         return stripMongoDoc(updated as unknown as Record<string, unknown>) as unknown as FoodDrop;
       });
       await addNotificationRecord({
@@ -1855,6 +2675,14 @@ export async function expireFoodDropAtomicAction(dropId: string): Promise<FoodDr
     drop.confirmations = drop.confirmations.map((c) => ({ ...c, paymentStatus: 'SIMULATED_REFUNDED' }));
     for (const o of localStore.orders) {
       if (o.linkedDropId === dropId) {
+        if (o.status !== 'CANCELLED' && (o.batchId || o.deliverySlotId)) {
+          await releaseOrderFromBatchAtomic({
+            orderId: o.id,
+            campusId: o.campusId,
+            deliverySlotId: o.deliverySlotId,
+            batchId: o.batchId,
+          });
+        }
         o.status = 'CANCELLED';
         o.paymentStatus = 'SIMULATED_REFUNDED';
       }

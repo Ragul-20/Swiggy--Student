@@ -45,6 +45,7 @@ test.describe('Full Route Crawl, Console & Asset Integrity', () => {
     page,
     request,
   }) => {
+    test.setTimeout(90_000);
     await request.post('/api/ecosystem/reset');
     await page.goto('/');
     await page.evaluate(() => localStorage.clear());

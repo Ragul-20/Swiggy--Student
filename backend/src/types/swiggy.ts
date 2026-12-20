@@ -38,6 +38,7 @@ export interface DemoUser {
   collegeIdNumber?: string;
   budgetAlertThreshold?: number;
   notificationsEnabled?: boolean;
+  demoPassword?: string;
 }
 
 export interface Restaurant {
@@ -126,6 +127,10 @@ export interface DropConfirmation {
   userName: string;
   quantity: number;
   totalAmount: number;
+  deliverySlotId?: string;
+  deliverySlotLabel?: string;
+  batchId?: string;
+  orderId?: string;
   paymentStatus: 'SIMULATED_HELD' | 'SIMULATED_CAPTURED' | 'SIMULATED_REFUNDED';
   confirmedAt: string;
 }
@@ -162,20 +167,65 @@ export interface OrderItem {
   selectedAddons?: string[];
 }
 
+export interface DeliverySlot {
+  id: string;
+  campusId: string;
+  label: string;
+  startHour: number;
+  endHour: number;
+  isAvailable: boolean;
+  confirmedOrdersCount: number;
+  expiresAt?: string;
+}
+
+export interface DeliveryBatch {
+  id: string;
+  campusId: string;
+  deliverySlotId: string;
+  deliverySlotLabel: string;
+  batchNumber: number;
+  orderCount: number;
+  maxCapacity: number;
+  status: 'OPEN' | 'FULL' | 'DISPATCHED';
+  orderIds: string[];
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface CampusCravePricingConfig {
+  regularDeliveryFee: number;
+  campusCraveDeliveryFee: number;
+  potentialSavings: number;
+  maxBatchSize: number;
+  isPrototypePricing: true;
+}
+
 export interface Order {
   id: string;
   userId: string;
   userName: string;
   campusId: string;
+  campusName?: string;
   restaurantId: string;
   restaurantName: string;
   items: OrderItem[];
   subtotal: number;
   discount: number;
+  regularDeliveryFee?: number;
+  deliveryFee?: number;
+  deliverySavings?: number;
   totalAmount: number;
   couponCode?: string;
   fulfilmentType: 'DELIVERY' | 'PICKUP';
   deliveryAddress: string;
+  campusCraveCoordinated?: boolean;
+  deliverySlotId?: string;
+  deliverySlotLabel?: string;
+  batchId?: string;
+  batchNumber?: number;
+  batchOrderCount?: number;
+  batchMaxCapacity?: number;
+  estimatedDeliveryWindow?: string;
   paymentMethod?: 'UPI_DEMO' | 'STUDENT_WALLET' | 'PAY_AT_PICKUP';
   paymentStatus?: 'SIMULATED_PAID' | 'SIMULATED_HELD' | 'SIMULATED_REFUNDED';
   linkedDropId?: string;
@@ -362,4 +412,7 @@ export interface EcosystemState {
   supportTickets?: SupportTicket[];
   reviews?: FoodReview[];
   auditLogs?: AuditLogEntry[];
+  deliverySlots?: DeliverySlot[];
+  deliveryBatches?: DeliveryBatch[];
+  craveDeliveryPricing?: CampusCravePricingConfig;
 }

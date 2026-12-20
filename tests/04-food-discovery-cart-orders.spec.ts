@@ -58,7 +58,10 @@ test.describe('Food Discovery, Cart, Coupons & Orders', () => {
     await expect(page).toHaveURL(/\/restaurant\/dashboard/);
     await page.goto('/restaurant/menu');
     const firstAvailBtn = page.getByRole('button', { name: 'Available' }).first();
-    await firstAvailBtn.click();
+    await Promise.all([
+      page.waitForResponse((r) => r.url().includes('/api/menu-items/') && r.request().method() === 'PUT'),
+      firstAvailBtn.click(),
+    ]);
 
     await page.goto('/login');
     await page.getByRole('button', { name: 'Aarav Sharma STUDENT' }).click();

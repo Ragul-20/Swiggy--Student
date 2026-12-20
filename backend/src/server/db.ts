@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { INITIAL_ECOSYSTEM_STATE } from '../data/seedData.ts';
+import { getControlledDemoPassword } from './authService.ts';
 import {
   BudgetExpenseModel,
   CampaignModel,
@@ -10,6 +11,8 @@ import {
   CommunityPostModel,
   CouponModel,
   CravingModel,
+  DeliveryBatchModel,
+  DeliverySlotModel,
   DemandPoolModel,
   FoodDropModel,
   FoodReviewModel,
@@ -110,18 +113,22 @@ export async function seedMongoIfEmpty(): Promise<void> {
   if (existingCampuses > 0) return;
 
   const seed = INITIAL_ECOSYSTEM_STATE;
-  const defaultDemoPass = hashPassword('demo123');
 
   await Promise.all([
     CampusModel.insertMany(seed.campuses.map((c) => ({ ...c, _id: c.id }))),
     UserModel.insertMany(
-      seed.users.map((u) => ({
-        ...u,
-        dailyBudget: u.dailyBudget ?? 150,
-        emailVerified: u.emailVerified ?? true,
-        _id: u.id,
-        passwordHash: defaultDemoPass,
-      }))
+      seed.users.map((u) => {
+        const controlledPw = getControlledDemoPassword(u.role);
+        return {
+          ...u,
+          dailyBudget: u.dailyBudget ?? 150,
+          emailVerified: u.emailVerified ?? true,
+          _id: u.id,
+          passwordHash: hashPassword(
+            controlledPw || crypto.randomBytes(24).toString('hex')
+          ),
+        };
+      })
     ),
     RestaurantModel.insertMany(
       seed.restaurants.map((r) => ({
@@ -221,9 +228,126 @@ export async function seedMongoIfEmpty(): Promise<void> {
   }
 }
 
+export async function ensureSeededDemoAccounts(opts?: {
+  forceResetPasswords?: boolean;
+}): Promise<void> {
+  const forceReset = Boolean(opts?.forceResetPasswords);
+  for (const u of INITIAL_ECOSYSTEM_STATE.users) {
+    const controlledPw = getControlledDemoPassword(u.role);
+    if (!controlledPw) continue;
+
+    const existing = await UserModel.findOne({
+      $or: [{ id: u.id }, { email: u.email.toLowerCase() }],
+    })
+      .select('+passwordHash')
+      .lean();
+
+    if (!existing) {
+      await UserModel.create({
+        ...u,
+        dailyBudget: u.dailyBudget ?? 150,
+        emailVerified: u.emailVerified ?? true,
+        _id: u.id,
+        passwordHash: hashPassword(controlledPw),
+      });
+      continue;
+    }
+
+    if (forceReset || !existing.passwordHash) {
+      await UserModel.updateOne(
+        { _id: existing._id },
+        { $set: { passwordHash: hashPassword(controlledPw), emailVerified: true } }
+      );
+    }
+  }
+}
+
+export const STANDARD_SLOT_WINDOWS = [
+  { key: '11-12', label: '11 AM – 12 PM', startHour: 11, endHour: 12 },
+  { key: '12-13', label: '12 PM – 1 PM', startHour: 12, endHour: 13 },
+  { key: '13-14', label: '1 PM – 2 PM', startHour: 13, endHour: 14 },
+  { key: '14-15', label: '2 PM – 3 PM', startHour: 14, endHour: 15 },
+] as const;
+
+export function buildDefaultSlotsForCampuses(
+  campuses: Array<{ id: string }>
+) {
+  return campuses.flatMap((c) =>
+    STANDARD_SLOT_WINDOWS.map((w) => ({
+      id: `slot-${c.id}-${w.key}`,
+      campusId: c.id,
+      label: w.label,
+      startHour: w.startHour,
+      endHour: w.endHour,
+      isAvailable: true,
+      confirmedOrdersCount: 0,
+    }))
+  );
+}
+
+export async function ensureDeliverySlotsSeeded(): Promise<void> {
+  const campuses = await CampusModel.find({}, { id: 1 }).lean();
+  const targetCampuses =
+    campuses.length > 0 ? campuses : INITIAL_ECOSYSTEM_STATE.campuses;
+  const slots = buildDefaultSlotsForCampuses(targetCampuses);
+  for (const s of slots) {
+    await DeliverySlotModel.updateOne(
+      { id: s.id },
+      { $setOnInsert: { ...s, _id: s.id } },
+      { upsert: true }
+    );
+  }
+}
+
+export async function resetMongoDevEcosystem(): Promise<void> {
+  if (!isMongoConnected()) return;
+  await Promise.all([
+    CampusModel.deleteMany({}),
+    UserModel.deleteMany({}),
+    RestaurantModel.deleteMany({}),
+    MenuItemModel.deleteMany({}),
+    CravingModel.deleteMany({}),
+    DemandPoolModel.deleteMany({}),
+    FoodDropModel.deleteMany({}),
+    OrderModel.deleteMany({}),
+    PaymentModel.deleteMany({}),
+    CouponModel.deleteMany({}),
+    CommunityPostModel.deleteMany({}),
+    CommunityPollModel.deleteMany({}),
+    NotificationModel.deleteMany({}),
+    BudgetExpenseModel.deleteMany({}),
+    CampaignModel.deleteMany({}),
+    SupportTicketModel.deleteMany({}),
+    FoodReviewModel.deleteMany({}),
+    DeliverySlotModel.deleteMany({}),
+    DeliveryBatchModel.deleteMany({}),
+  ]);
+  await seedMongoIfEmpty();
+  await ensureSeededDemoAccounts({ forceResetPasswords: true });
+  await ensureDeliverySlotsSeeded();
+}
+
+let mongoListenersAttached = false;
+
+function attachMongoListeners(): void {
+  if (mongoListenersAttached) return;
+  mongoListenersAttached = true;
+  mongoose.connection.on('connected', () => {
+    mongoConnectedState = true;
+    lastMongoError = null;
+  });
+  mongoose.connection.on('disconnected', () => {
+    mongoConnectedState = false;
+  });
+  mongoose.connection.on('error', (err) => {
+    lastMongoError = err instanceof Error ? err.message : 'MongoDB connection error';
+  });
+}
+
 export async function connectMongoIfConfigured(): Promise<boolean> {
   if (!isMongoConfigured()) {
     mongoConnectedState = false;
+    lastMongoError = 'MONGODB_URI is not configured.';
     return false;
   }
   if (mongoose.connection.readyState === 1) {
@@ -232,18 +356,21 @@ export async function connectMongoIfConfigured(): Promise<boolean> {
   }
   if (mongoConnectPromise) return mongoConnectPromise;
 
+  attachMongoListeners();
+
   mongoConnectPromise = (async () => {
     try {
       const uri = process.env.MONGODB_URI!.trim();
       const dbName = process.env.MONGODB_DB_NAME?.trim() || 'swiggy_student';
-      mongoose.set('sanitizeFilter', true);
       await mongoose.connect(uri, {
         dbName,
         serverSelectionTimeoutMS: 6000,
       });
-      await seedMongoIfEmpty();
       mongoConnectedState = true;
       lastMongoError = null;
+      await seedMongoIfEmpty();
+      await ensureSeededDemoAccounts();
+      await ensureDeliverySlotsSeeded();
       console.log(`Connected to MongoDB (${dbName})`);
       return true;
     } catch (err) {

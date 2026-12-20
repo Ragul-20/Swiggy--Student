@@ -4,6 +4,7 @@ interface Bucket {
 }
 
 const memoryBuckets = new Map<string, Bucket>();
+const activeRedisKeys = new Set<string>();
 
 function resolveRedisRestConfig(): { baseUrl: string; token: string } | null {
   const restUrl = process.env.REDIS_REST_URL?.trim();
@@ -48,6 +49,7 @@ async function checkRedisRateLimit(
   if (!cfg) return null;
   const windowSec = Math.max(1, Math.ceil(windowMs / 1000));
   const redisKey = `rl:swiggy_student:${key}`;
+  activeRedisKeys.add(redisKey);
 
   try {
     const res = await fetch(`${cfg.baseUrl}/pipeline`, {
@@ -128,8 +130,28 @@ export async function enforceRateLimit(
   return worst;
 }
 
-export function clearRateLimitBuckets(): void {
+export async function clearRateLimitBuckets(): Promise<void> {
   memoryBuckets.clear();
+  const cfg = resolveRedisRestConfig();
+  if (!cfg || activeRedisKeys.size === 0) {
+    activeRedisKeys.clear();
+    return;
+  }
+  const keys = Array.from(activeRedisKeys);
+  activeRedisKeys.clear();
+  try {
+    await fetch(`${cfg.baseUrl}/pipeline`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify([['DEL', ...keys]]),
+      signal: AbortSignal.timeout(1500),
+    });
+  } catch {
+    // Ignore cleanup errors during local demo reset
+  }
 }
 
 export function extractClientKey(

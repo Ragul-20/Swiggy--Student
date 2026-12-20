@@ -80,6 +80,8 @@ export const placeOrderSchema = z.object({
   couponCode: optionalSafeText(40),
   paymentMethod: z.enum(['UPI_DEMO', 'STUDENT_WALLET', 'PAY_AT_PICKUP']).optional(),
   campusId: optionalSafeText(64),
+  campusCraveCoordinated: z.boolean().optional(),
+  deliverySlotId: optionalSafeText(80),
   idempotencyKey: optionalSafeText(128),
 });
 
@@ -116,7 +118,13 @@ export const createFoodDropSchema = z.object({
 
 export const confirmFoodDropSchema = z.object({
   quantity: z.number().int().min(1).max(4).default(1),
+  deliverySlotId: optionalSafeText(80),
   idempotencyKey: optionalSafeText(128),
+});
+
+export const updateDeliverySlotSchema = z.object({
+  isAvailable: z.boolean().optional(),
+  expiresAt: z.string().nullable().optional(),
 });
 
 export const dropStageSchema = z.object({

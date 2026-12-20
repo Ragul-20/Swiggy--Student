@@ -20,3 +20,17 @@ backend/.env.*
 !frontend/.env.example
 !backend/.env.example
 qa-failure-screenshots/
+backups/
+*.zip
+tmp/
+temp/
+*.tmp
+.vite-temp/
+frontend/.vite-temp/
+backups/
+*.zip
+tmp/
+temp/
+*.tmp
+.vite-temp/
+frontend/.vite-temp/

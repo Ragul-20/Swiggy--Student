@@ -17,6 +17,8 @@ export interface JwtPayload {
   email: string;
   role: UserRole;
   campusId: string;
+  sid?: string;
+  jti?: string;
   typ?: 'access';
 }
 
@@ -36,11 +38,12 @@ interface LocalRefreshRecord {
 }
 
 const localRefreshStore = new Map<string, LocalRefreshRecord>();
+const revokedSessionFamilies = new Set<string>();
 
 function isValidSecretValue(value: string | undefined): value is string {
   return Boolean(
     value &&
-      value.length >= 16 &&
+      value.length >= 8 &&
       !value.includes('CHANGE_ME') &&
       !value.includes('YOUR_')
   );
@@ -93,13 +96,15 @@ function getRefreshMaxAgeMs(): number {
   return amount * (multipliers[unit] || 24 * 60 * 60 * 1000);
 }
 
-export function signAuthToken(user: DemoUser): string {
+export function signAuthToken(user: DemoUser, sessionId?: string): string {
   return jwt.sign(
     {
       sub: user.id,
       email: user.email,
       role: user.role,
       campusId: user.campusId,
+      ...(sessionId ? { sid: sessionId } : {}),
+      jti: crypto.randomUUID(),
       typ: 'access',
     } satisfies JwtPayload,
     getJwtAccessSecret(),
@@ -183,12 +188,14 @@ function getCookieSecurityFlags(req?: Request) {
     req?.secure ||
       (typeof forwardedProto === 'string' && forwardedProto.toLowerCase().includes('https'))
   );
-  const sameSite: 'none' | 'lax' =
-    isProd || process.env.COOKIE_SAME_SITE === 'none' ? 'none' : 'lax';
+  const crossSiteCookies =
+    (isProd || process.env.COOKIE_SAME_SITE === 'none') && isHttps;
+  const domain = process.env.COOKIE_DOMAIN?.trim();
   return {
     httpOnly: true,
-    sameSite,
-    secure: sameSite === 'none' ? true : isProd || isHttps,
+    sameSite: (crossSiteCookies ? 'none' : 'lax') as 'none' | 'lax',
+    secure: isHttps,
+    ...(domain ? { domain } : {}),
   };
 }
 
@@ -238,8 +245,8 @@ export async function issueSessionTokens(
   req?: Request,
   existingFamilyId?: string
 ): Promise<{ accessToken: string; refreshToken: string; familyId: string }> {
-  const accessToken = signAuthToken(user);
   const familyId = existingFamilyId || `fam-${crypto.randomUUID()}`;
+  const accessToken = signAuthToken(user, familyId);
   const rawRefreshToken = jwt.sign(
     {
       sub: user.id,
@@ -267,6 +274,8 @@ export async function issueSessionTokens(
 }
 
 export async function revokeRefreshFamily(familyId: string): Promise<void> {
+  if (!familyId) return;
+  revokedSessionFamilies.add(familyId);
   const now = new Date();
   if (isMongoConnected()) {
     await RefreshTokenModel.updateMany(
@@ -282,9 +291,43 @@ export async function revokeRefreshFamily(familyId: string): Promise<void> {
   }
 }
 
+export async function isSessionFamilyRevoked(familyId: string | undefined): Promise<boolean> {
+  if (!familyId) return false;
+  if (revokedSessionFamilies.has(familyId)) return true;
+  if (isMongoConnected()) {
+    const revokedDoc = await RefreshTokenModel.findOne({
+      familyId,
+      revokedAt: { $exists: true },
+    })
+      .select({ _id: 1 })
+      .lean();
+    if (revokedDoc) {
+      revokedSessionFamilies.add(familyId);
+      return true;
+    }
+  } else {
+    for (const item of localRefreshStore.values()) {
+      if (item.familyId === familyId && item.revokedAt) {
+        revokedSessionFamilies.add(familyId);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export async function revokeAllUserSessions(userId: string): Promise<void> {
   const now = new Date();
   if (isMongoConnected()) {
+    const userTokens = await RefreshTokenModel.find({
+      userId,
+      revokedAt: { $exists: false },
+    })
+      .select({ familyId: 1 })
+      .lean();
+    for (const t of userTokens) {
+      revokedSessionFamilies.add(t.familyId);
+    }
     await RefreshTokenModel.updateMany(
       { userId, revokedAt: { $exists: false } },
       { $set: { revokedAt: now } }
@@ -293,6 +336,7 @@ export async function revokeAllUserSessions(userId: string): Promise<void> {
   }
   for (const [key, item] of localRefreshStore.entries()) {
     if (item.userId === userId && !item.revokedAt) {
+      revokedSessionFamilies.add(item.familyId);
       localRefreshStore.set(key, { ...item, revokedAt: now });
     }
   }
@@ -310,6 +354,16 @@ export async function revokeSessionFromRequest(req: Request, res: Response): Pro
       if (rec) await revokeRefreshFamily(rec.familyId);
     }
   }
+
+  // Also revoke the session family carried in the active access JWT (supports Bearer-only clients)
+  const rawAccess = extractTokenFromRequest(req);
+  if (rawAccess) {
+    const payload = verifyAuthToken(rawAccess);
+    if (payload?.sid) {
+      await revokeRefreshFamily(payload.sid);
+    }
+  }
+
   clearAuthCookie(res, req);
 }
 
@@ -393,6 +447,41 @@ export async function rotateRefreshSession(
 
 export function clearLocalRefreshTokens(): void {
   localRefreshStore.clear();
+  revokedSessionFamilies.clear();
+}
+
+export function getControlledDemoPassword(role: UserRole): string | null {
+  const isProduction = process.env.NODE_ENV === 'production';
+  if (role === 'PLATFORM_ADMIN') {
+    const adminPass = process.env.DEMO_ADMIN_PASSWORD?.trim();
+    if (adminPass) return adminPass;
+    if (!isProduction || process.env.ALLOW_DEMO_ECOSYSTEM_API === 'true') {
+      return process.env.DEMO_ACCOUNT_PASSWORD?.trim() || 'demo123';
+    }
+    return null;
+  }
+  return process.env.DEMO_ACCOUNT_PASSWORD?.trim() || 'demo123';
+}
+
+export function isDemoLoginConfigured(): boolean {
+  const isProduction = process.env.NODE_ENV === 'production';
+  if (!isProduction) return true;
+  return (
+    process.env.ENABLE_DEMO_LOGIN === 'true' ||
+    process.env.ENABLE_DEMO_SWITCHER === 'true' ||
+    process.env.ALLOW_DEMO_ECOSYSTEM_API === 'true'
+  );
+}
+
+export function isPlatformAdminDemoConfigured(): boolean {
+  const isProduction = process.env.NODE_ENV === 'production';
+  if (!isProduction) return true;
+  if (process.env.ALLOW_DEMO_ECOSYSTEM_API === 'true') return true;
+  return (
+    isDemoLoginConfigured() &&
+    process.env.ENABLE_ADMIN_DEMO_LOGIN === 'true' &&
+    Boolean(process.env.DEMO_ADMIN_PASSWORD?.trim())
+  );
 }
 
 export function isDemoServerAllowed(): boolean {
@@ -444,8 +533,8 @@ export async function requireAuth(
     return;
   }
   const payload = verifyAuthToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Session expired or invalid token. Please sign in again.' });
+  if (!payload || (await isSessionFamilyRevoked(payload.sid))) {
+    res.status(401).json({ error: 'Session expired or logged out. Please sign in again.' });
     return;
   }
   const user = await resolveUserById(payload.sub);
@@ -466,7 +555,7 @@ export async function optionalAuth(
   const token = extractTokenFromRequest(req);
   if (token) {
     const payload = verifyAuthToken(token);
-    if (payload) {
+    if (payload && !(await isSessionFamilyRevoked(payload.sid))) {
       const user = await resolveUserById(payload.sub);
       if (user) {
         req.authUser = user;

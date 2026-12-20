@@ -223,7 +223,7 @@ export const DemoLoginModal: React.FC = () => {
                       {meta.subtitle}
                     </p>
                     <p className="text-[10px] font-semibold text-[#242424]/70 mt-2">
-                      Campus: {campusName} · Demo password: <code className="font-mono-num">demo123</code>
+                      Campus: {campusName} · Authenticates via backend JWT
                     </p>
                   </button>
                 );

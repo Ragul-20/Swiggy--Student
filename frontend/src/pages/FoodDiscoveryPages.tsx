@@ -9,6 +9,7 @@ import {
   MessageSquare,
   Minus,
   Plus,
+  Receipt,
   RotateCcw,
   Search,
   ShoppingBag,
@@ -21,8 +22,8 @@ import {
 } from 'lucide-react';
 import { DishVisual } from '../components/DishVisual.tsx';
 import { useApp } from '../context/AppContext.tsx';
-import { uploadDishImage } from '../lib/api.ts';
-import type { FoodReview, MenuAddon } from '../types/swiggy.ts';
+import { apiClient, uploadDishImage } from '../lib/api.ts';
+import type { FoodReview, MenuAddon, Order } from '../types/swiggy.ts';
 
 export const DiscoverPage: React.FC<{ restaurantsOnly?: boolean }> = ({ restaurantsOnly = false }) => {
   const {
@@ -849,7 +850,8 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
 
   const [couponInput, setCouponInput] = useState(pendingCouponCode || '');
   const [appliedCoupon, setAppliedCoupon] = useState<{ code: string; discount: number; message: string } | null>(null);
-  const [fulfilmentType, setFulfilmentType] = useState<'DELIVERY' | 'PICKUP'>('PICKUP');
+  const [fulfilmentMode, setFulfilmentMode] = useState<'PICKUP' | 'DELIVERY' | 'CRAVE_BATCH'>('PICKUP');
+  const [selectedSlotId, setSelectedSlotId] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<'UPI_DEMO' | 'STUDENT_WALLET' | 'PAY_AT_PICKUP'>('UPI_DEMO');
   const [address, setAddress] = useState(
     selectedCampus.pickupHubs[0] || currentUser.hostelBlock || 'Main Campus Hub'
@@ -858,14 +860,38 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
 
   const firstRestId = cart[0]?.menuItem.restaurantId;
   const distinctKitchens = new Set(cart.map((c) => c.menuItem.restaurantName)).size;
+  const pricing = ecosystem.craveDeliveryPricing || {
+    regularDeliveryFee: 40,
+    campusCraveDeliveryFee: 10,
+    potentialSavings: 30,
+    maxBatchSize: 10,
+    isPrototypePricing: true as const,
+  };
+  const pricingLabel =
+    'Illustrative Prototype Pricing (Not official Swiggy prices · ₹0 student subscription)';
+  const campusSlots = (ecosystem.deliverySlots || [])
+    .filter((s) => s.campusId === selectedCampus.id)
+    .sort((a, b) => a.startHour - b.startHour);
+  const campusBatches = (ecosystem.deliveryBatches || []).filter(
+    (b) => b.campusId === selectedCampus.id
+  );
+  const isSlotDisabled = (slot: { isAvailable: boolean; expiresAt?: string }) =>
+    !slot.isAvailable || (Boolean(slot.expiresAt) && new Date(slot.expiresAt!).getTime() <= Date.now());
+
+  useEffect(() => {
+    const firstValid = campusSlots.find((s) => !isSlotDisabled(s));
+    if (!selectedSlotId || !campusSlots.some((s) => s.id === selectedSlotId && !isSlotDisabled(s))) {
+      setSelectedSlotId(firstValid?.id || '');
+    }
+  }, [selectedCampus.id, campusSlots.length]);
 
   useEffect(() => {
     setAddress(
-      fulfilmentType === 'PICKUP'
+      fulfilmentMode === 'PICKUP'
         ? selectedCampus.pickupHubs[0] || 'Main Campus Hub'
         : currentUser.hostelBlock || selectedCampus.hostels[0] || 'Hostel Gate'
     );
-  }, [selectedCampus.id, selectedCampus.pickupHubs, selectedCampus.hostels, currentUser.hostelBlock, fulfilmentType]);
+  }, [selectedCampus.id, selectedCampus.pickupHubs, selectedCampus.hostels, currentUser.hostelBlock, fulfilmentMode]);
 
   useEffect(() => {
     if (pendingCouponCode && cartSubtotal > 0) {
@@ -903,16 +929,21 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
   };
 
   const discountAmount = appliedCoupon?.code ? appliedCoupon.discount : 0;
-  const finalTotal = Math.max(0, cartSubtotal - discountAmount);
+  const isCraveBatchMode = fulfilmentMode === 'CRAVE_BATCH';
+  const cravingDeliveryFee = isCraveBatchMode ? pricing.campusCraveDeliveryFee : 0;
+  const cravingDeliverySavings = isCraveBatchMode ? pricing.potentialSavings : 0;
+  const finalTotal = Math.max(0, cartSubtotal - discountAmount) + cravingDeliveryFee;
 
   const handleConfirmOrder = async () => {
     setPlacing(true);
     await new Promise((r) => setTimeout(r, 400));
     const created = await placeOrder({
-      fulfilmentType,
+      fulfilmentType: fulfilmentMode === 'PICKUP' ? 'PICKUP' : 'DELIVERY',
       deliveryAddress: address,
       couponCode: appliedCoupon?.code || undefined,
       paymentMethod,
+      campusCraveCoordinated: isCraveBatchMode,
+      deliverySlotId: isCraveBatchMode ? selectedSlotId || undefined : undefined,
     });
     setPlacing(false);
     if (created) {
@@ -1013,15 +1044,15 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
                 </span>
               )}
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <button
                 type="button"
                 onClick={() => {
-                  setFulfilmentType('PICKUP');
+                  setFulfilmentMode('PICKUP');
                   setAddress(selectedCampus.pickupHubs[0] || 'Main Campus Hub');
                 }}
                 className={`p-3 rounded-xl border text-left text-xs font-bold cursor-pointer ${
-                  fulfilmentType === 'PICKUP'
+                  fulfilmentMode === 'PICKUP'
                     ? 'bg-[#FFF0E8] border-[#FC4C02] text-[#FC4C02]'
                     : 'bg-[#FFF8F4] border-black/8 text-[#242424]'
                 }`}
@@ -1031,21 +1062,95 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
               <button
                 type="button"
                 onClick={() => {
-                  setFulfilmentType('DELIVERY');
+                  setFulfilmentMode('DELIVERY');
                   setAddress(currentUser.hostelBlock || selectedCampus.hostels[0] || 'Hostel Gate');
                 }}
                 className={`p-3 rounded-xl border text-left text-xs font-bold cursor-pointer ${
-                  fulfilmentType === 'DELIVERY'
+                  fulfilmentMode === 'DELIVERY'
                     ? 'bg-[#FFF0E8] border-[#FC4C02] text-[#FC4C02]'
                     : 'bg-[#FFF8F4] border-black/8 text-[#242424]'
                 }`}
               >
                 Hostel Gate Delivery (Demo)
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFulfilmentMode('CRAVE_BATCH');
+                  setAddress(currentUser.hostelBlock || selectedCampus.hostels[0] || 'Hostel Gate');
+                }}
+                className={`p-3 rounded-xl border text-left text-xs font-bold cursor-pointer ${
+                  fulfilmentMode === 'CRAVE_BATCH'
+                    ? 'bg-[#FFF0E8] border-[#FC4C02] text-[#FC4C02]'
+                    : 'bg-[#FFF8F4] border-black/8 text-[#242424]'
+                }`}
+              >
+                Campus Crave Smart Batch (₹{pricing.campusCraveDeliveryFee} · Save ₹{pricing.potentialSavings})
+              </button>
             </div>
+            {isCraveBatchMode && (
+              <div className="bg-[#FFF8F4] rounded-2xl p-4 border border-[#FC4C02]/20 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-[#242424]">
+                      Select Lunch Delivery Slot ({selectedCampus.collegeName})
+                    </p>
+                    <p className="text-[11px] text-[#686868]">
+                      Automatically joins an open batch (max 10 orders/batch) — no group invite needed.
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-bold text-[#16A36A] bg-[#ECFDF5] px-2.5 py-1 rounded-full">
+                    ₹0 Subscription
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {campusSlots.map((slot) => {
+                    const disabled = isSlotDisabled(slot);
+                    const slotBatches = campusBatches
+                      .filter((b) => b.deliverySlotId === slot.id)
+                      .sort((a, b) => b.batchNumber - a.batchNumber);
+                    const openBatch =
+                      slotBatches.find((b) => b.status === 'OPEN' && b.orderCount < 10) || slotBatches[0];
+                    const nextNum = openBatch
+                      ? openBatch.orderCount >= 10
+                        ? openBatch.batchNumber + 1
+                        : openBatch.batchNumber
+                      : 1;
+                    const currCount = openBatch && openBatch.orderCount < 10 ? openBatch.orderCount : 0;
+                    const remaining = 10 - currCount;
+
+                    return (
+                      <button
+                        key={slot.id}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => setSelectedSlotId(slot.id)}
+                        className={`p-3 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                          selectedSlotId === slot.id
+                            ? 'bg-white border-[#FC4C02] ring-1 ring-[#FC4C02]'
+                            : 'bg-white/80 border-black/10 hover:border-[#FC4C02]/50'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-[#242424]">{slot.label}</span>
+                          <span className="text-[11px] font-bold text-[#FC4C02] tabular-nums">
+                            {slot.confirmedOrdersCount} orders
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#686868] mt-1 tabular-nums">
+                          {disabled
+                            ? 'Slot expired / unavailable'
+                            : `Batch #${nextNum} (${currCount}/10) · ${remaining} spots left`}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             <div>
               <label className="block text-xs font-semibold text-[#686868] mb-1">
-                {fulfilmentType === 'PICKUP' ? 'Select Campus Pickup Hub' : 'Hostel Block / Drop Point'}
+                {fulfilmentMode === 'PICKUP' ? 'Select Campus Pickup Hub' : 'Hostel Block / Drop Point'}
               </label>
               <input
                 type="text"
@@ -1138,23 +1243,42 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
               <span>Student Discount</span>
               <span>−₹{discountAmount}</span>
             </div>
-            <div className="flex justify-between text-[#686868]">
-              <span>Campus Handling (Demo)</span>
-              <span>₹0</span>
-            </div>
+            {isCraveBatchMode ? (
+              <>
+                <div className="flex justify-between text-[#686868]">
+                  <span>Regular Delivery Fee</span>
+                  <span className="line-through">₹{pricing.regularDeliveryFee}</span>
+                </div>
+                <div className="flex justify-between text-[#242424] font-semibold">
+                  <span>Campus Crave Delivery Fee</span>
+                  <span>₹{cravingDeliveryFee}</span>
+                </div>
+                <div className="flex justify-between text-[#16A36A] font-bold">
+                  <span>Potential Student Savings</span>
+                  <span>₹{cravingDeliverySavings}</span>
+                </div>
+              </>
+            ) : (
+              <div className="flex justify-between text-[#686868]">
+                <span>Campus Handling (Demo)</span>
+                <span>₹0</span>
+              </div>
+            )}
             <div className="flex justify-between font-extrabold text-lg text-[#242424] pt-2 border-t border-black/8">
-              <span>Total Payable</span>
+              <span>Final Payable</span>
               <span>₹{finalTotal}</span>
             </div>
           </div>
 
           <p className="text-[11px] text-[#686868] bg-[#FFF8F4] p-3 rounded-xl leading-relaxed">
-            Simulated Checkout: No real money is charged. Confirming updates your Smart Student Budget dashboard immediately.
+            {isCraveBatchMode
+              ? `${pricingLabel}. No real money charged in hackathon prototype.`
+              : 'Simulated Checkout: No real money is charged. Confirming updates your Smart Student Budget dashboard immediately.'}
           </p>
 
           <button
             onClick={() => void handleConfirmOrder()}
-            disabled={placing}
+            disabled={placing || (isCraveBatchMode && !selectedSlotId)}
             className="w-full py-3.5 rounded-xl bg-[#FC4C02] hover:bg-[#E9440A] text-white font-bold text-sm transition-colors cursor-pointer disabled:opacity-60"
           >
             {placing ? 'Placing Demo Order...' : `Place Demo Order · ₹${finalTotal}`}
@@ -1175,7 +1299,11 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
     editFoodReview,
     navigate,
   } = useApp();
-  const [filterTab, setFilterTab] = useState<'ALL' | 'ACTIVE' | 'PAST'>('ALL');
+  const [filterTab, setFilterTab] = useState<'ALL' | 'ACTIVE' | 'DELIVERED' | 'CANCELLED'>('ALL');
+  const [ordersData, setOrdersData] = useState<Order[] | null>(null);
+  const [detailOrder, setDetailOrder] = useState<Order | null>(null);
+  const [loadingOrders, setLoadingOrders] = useState<boolean>(true);
+  const [ordersError, setOrdersError] = useState<string>('');
   const [reviewTarget, setReviewTarget] = useState<{
     orderId: string;
     menuItemId: string;
@@ -1350,13 +1478,85 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
       </div>
     );
 
-  const myOrders = ecosystem.orders.filter((o) => o.userId === currentUser.id);
+  const fetchOrdersFromApi = async () => {
+    setLoadingOrders(true);
+    setOrdersError('');
+    try {
+      if (orderId) {
+        const res = await apiClient.getOrderById(orderId);
+        if (res.ok && res.data?.order) {
+          setDetailOrder(res.data.order);
+        } else {
+          setDetailOrder(null);
+          if (res.status !== 404) {
+            setOrdersError(res.error || 'Could not load order details.');
+          }
+        }
+      } else {
+        const res = await apiClient.getOrders();
+        if (res.ok && res.data) {
+          setOrdersData(res.data.orders);
+        } else {
+          setOrdersError(res.error || 'Failed to fetch your orders.');
+        }
+      }
+    } finally {
+      setLoadingOrders(false);
+    }
+  };
+
+  useEffect(() => {
+    void fetchOrdersFromApi();
+  }, [currentUser.id, orderId]);
+
+  const myOrders = (ordersData ?? ecosystem.orders.filter((o) => o.userId === currentUser.id))
+    .filter((o) => o.userId === currentUser.id);
+  const activeCount = myOrders.filter(
+    (o) => o.status === 'PLACED' || o.status === 'PREPARING' || o.status === 'READY_FOR_PICKUP'
+  ).length;
+  const deliveredCount = myOrders.filter((o) => o.status === 'DELIVERED').length;
+  const cancelledCount = myOrders.filter((o) => o.status === 'CANCELLED').length;
+
   const filteredOrders = myOrders.filter((o) => {
-    if (filterTab === 'ACTIVE') return o.status === 'PLACED' || o.status === 'PREPARING' || o.status === 'READY_FOR_PICKUP';
-    if (filterTab === 'PAST') return o.status === 'DELIVERED' || o.status === 'CANCELLED';
+    if (filterTab === 'ACTIVE') {
+      return o.status === 'PLACED' || o.status === 'PREPARING' || o.status === 'READY_FOR_PICKUP';
+    }
+    if (filterTab === 'DELIVERED') return o.status === 'DELIVERED';
+    if (filterTab === 'CANCELLED') return o.status === 'CANCELLED';
     return true;
   });
-  const activeOrder = orderId ? ecosystem.orders.find((o) => o.id === orderId) : null;
+
+  const activeOrder = orderId
+    ? detailOrder || ecosystem.orders.find((o) => o.id === orderId && o.userId === currentUser.id) || null
+    : null;
+
+  if (loadingOrders && ((orderId && !activeOrder) || (!orderId && ordersData === null))) {
+    return (
+      <div className="max-w-[960px] mx-auto px-4 sm:px-6 py-14 space-y-4">
+        <div className="bg-white rounded-[24px] p-8 border border-black/5 shadow-sm flex items-center justify-center gap-3 text-sm font-semibold text-[#686868]">
+          <div className="w-5 h-5 rounded-full border-2 border-[#FC4C02] border-t-transparent animate-spin" />
+          <span>Loading your orders...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (ordersError && ((orderId && !activeOrder) || (!orderId && myOrders.length === 0))) {
+    return (
+      <div className="max-w-[720px] mx-auto px-4 sm:px-6 py-16 text-center">
+        <div className="bg-white rounded-[26px] p-10 border border-red-200 shadow-sm space-y-4">
+          <h1 className="font-display text-2xl font-extrabold text-[#242424]">Unable to load orders</h1>
+          <p className="text-sm text-red-600">{ordersError}</p>
+          <button
+            onClick={() => void fetchOrdersFromApi()}
+            className="px-5 py-2.5 rounded-xl bg-[#FC4C02] text-white text-sm font-bold cursor-pointer"
+          >
+            Try Again
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (orderId && !activeOrder) {
     return (
@@ -1376,7 +1576,7 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
   }
 
   const handleReorder = (ordId: string) => {
-    const target = ecosystem.orders.find((o) => o.id === ordId);
+    const target = myOrders.find((o) => o.id === ordId) || detailOrder;
     if (!target) return;
     target.items.forEach((oi) => {
       const menuMatch = ecosystem.menuItems.find((m) => m.id === oi.menuItemId);
@@ -1385,10 +1585,20 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
     navigate('/cart');
   };
 
+  const handleCancelOrder = async (ordId: string) => {
+    const ok = await cancelOrder(ordId);
+    if (ok) {
+      await fetchOrdersFromApi();
+    }
+  };
+
   if (activeOrder) {
     const steps = ['PLACED', 'PREPARING', 'READY_FOR_PICKUP', 'DELIVERED'] as const;
     const currentStepIdx = steps.indexOf(activeOrder.status as (typeof steps)[number]);
     const isCancelled = activeOrder.status === 'CANCELLED';
+    const canCancel =
+      !activeOrder.linkedDropId &&
+      (activeOrder.status === 'PLACED' || activeOrder.status === 'PREPARING');
 
     return (
       <div className="max-w-[760px] mx-auto px-4 sm:px-6 py-10 space-y-6">
@@ -1397,9 +1607,9 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
           onClick={() => navigate('/orders')}
           className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#686868] hover:text-[#242424] cursor-pointer"
         >
-          <ArrowLeft size={16} /> All Order History
+          <ArrowLeft size={16} /> Back to My Orders
         </button>
-        <div className="bg-white rounded-[26px] p-7 border border-black/5 shadow-sm">
+        <div className="bg-white rounded-[26px] p-6 sm:p-7 border border-black/5 shadow-sm">
           <div className="flex items-center justify-between flex-wrap gap-3">
             <div>
               <p className="text-xs font-bold uppercase tracking-wider text-[#16A36A] flex items-center gap-1.5">
@@ -1408,10 +1618,21 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
               <h1 className="font-display text-2xl font-extrabold text-[#242424] mt-1">
                 {activeOrder.restaurantName}
               </h1>
+              <p className="text-xs text-[#686868] mt-0.5">
+                Placed on{' '}
+                {new Date(activeOrder.createdAt).toLocaleString('en-IN', {
+                  dateStyle: 'medium',
+                  timeStyle: 'short',
+                })}
+              </p>
             </div>
             <span
               className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${
-                isCancelled ? 'bg-red-50 text-red-600' : 'bg-[#FFF0E8] text-[#FC4C02]'
+                isCancelled
+                  ? 'bg-red-50 text-red-600'
+                  : activeOrder.status === 'DELIVERED'
+                    ? 'bg-[#ECFDF5] text-[#16A36A]'
+                    : 'bg-[#FFF0E8] text-[#FC4C02]'
               }`}
             >
               {activeOrder.status.replace(/_/g, ' ')}
@@ -1429,6 +1650,47 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
               <span className="font-semibold text-[#16A36A]">({activeOrder.paymentStatus.replace(/_/g, ' ')})</span>
             )}
           </p>
+
+          {(activeOrder.deliverySlotId || activeOrder.batchId || activeOrder.campusCraveCoordinated) && (
+            <div className="mt-4 p-4 rounded-2xl bg-[#FFF8F4] border border-[#FC4C02]/20 grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+              <div>
+                <p className="text-[#686868]">Order ID</p>
+                <p className="font-bold text-[#242424] font-mono-num">#{activeOrder.id}</p>
+              </div>
+              <div>
+                <p className="text-[#686868]">Campus</p>
+                <p className="font-bold text-[#242424]">
+                  {activeOrder.campusName ||
+                    ecosystem.campuses.find((c) => c.id === activeOrder.campusId)?.collegeName ||
+                    activeOrder.campusId}
+                </p>
+              </div>
+              <div>
+                <p className="text-[#686868]">Selected Delivery Slot</p>
+                <p className="font-bold text-[#FC4C02]">
+                  {activeOrder.deliverySlotLabel || 'Scheduled Slot'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[#686868]">Batch ID</p>
+                <p className="font-bold text-[#242424] font-mono-num">
+                  {activeOrder.batchId || 'Assigned'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[#686868]">Batch Order Count</p>
+                <p className="font-bold text-[#16A36A] tabular-nums">
+                  {activeOrder.batchOrderCount ?? 1} / {activeOrder.batchMaxCapacity ?? 10} orders
+                </p>
+              </div>
+              <div>
+                <p className="text-[#686868]">Estimated Delivery Window</p>
+                <p className="font-bold text-[#242424]">
+                  {activeOrder.estimatedDeliveryWindow || activeOrder.deliverySlotLabel || 'Next Slot'}
+                </p>
+              </div>
+            </div>
+          )}
 
           {/* 4-Step Live Status Stepper */}
           {!isCancelled && (
@@ -1495,15 +1757,31 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
 
           <div className="mt-4 pt-4 border-t border-black/8 space-y-1.5 text-sm tabular-nums">
             <div className="flex justify-between text-[#686868]">
-              <span>Subtotal</span>
+              <span>Item Subtotal</span>
               <span>₹{activeOrder.subtotal}</span>
             </div>
             <div className="flex justify-between text-[#16A36A]">
               <span>Discount {activeOrder.couponCode ? `(${activeOrder.couponCode})` : ''}</span>
               <span>−₹{activeOrder.discount}</span>
             </div>
+            {activeOrder.campusCraveCoordinated && (
+              <>
+                <div className="flex justify-between text-[#686868]">
+                  <span>Regular Delivery Fee</span>
+                  <span className="line-through">₹{activeOrder.regularDeliveryFee ?? 40}</span>
+                </div>
+                <div className="flex justify-between text-[#242424] font-semibold">
+                  <span>Campus Crave Delivery Fee</span>
+                  <span>₹{activeOrder.deliveryFee ?? 10}</span>
+                </div>
+                <div className="flex justify-between text-[#16A36A] font-bold">
+                  <span>Potential Student Savings (Prototype Pricing)</span>
+                  <span>₹{activeOrder.deliverySavings ?? 30}</span>
+                </div>
+              </>
+            )}
             <div className="flex justify-between font-extrabold text-base text-[#242424] pt-2">
-              <span>Total Paid (Demo)</span>
+              <span>Final Payable (Demo)</span>
               <span>₹{activeOrder.totalAmount}</span>
             </div>
           </div>
@@ -1521,9 +1799,9 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
             >
               See Budget Impact →
             </button>
-            {activeOrder.status === 'PLACED' && !activeOrder.linkedDropId && (
+            {canCancel && (
               <button
-                onClick={() => cancelOrder(activeOrder.id)}
+                onClick={() => void handleCancelOrder(activeOrder.id)}
                 className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-red-50 text-red-600 text-xs font-bold cursor-pointer"
               >
                 <XCircle size={14} /> Cancel Order
@@ -1540,88 +1818,195 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
       {renderReviewModal()}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-[#242424]">
-            Order History
+          <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-[#242424] flex items-center gap-2.5">
+            <Receipt size={26} className="text-[#FC4C02]" /> My Orders
           </h1>
           <p className="text-sm text-[#686868] mt-1">
-            Connected directly to your Smart Student Budget tracker ({myOrders.length} orders)
+            Order History · Connected directly to your Smart Student Budget tracker ({myOrders.length} orders)
           </p>
         </div>
         <button
           onClick={() => navigate('/discover')}
-          className="px-4 py-2.5 rounded-xl bg-[#FC4C02] text-white text-xs font-bold cursor-pointer"
+          className="px-4 py-2.5 rounded-xl bg-[#FC4C02] hover:bg-[#E9440A] text-white text-xs font-bold cursor-pointer"
         >
           Order Food
         </button>
       </div>
 
-      <div className="flex items-center gap-2">
-        {(['ALL', 'ACTIVE', 'PAST'] as const).map((t) => (
+      <div className="flex flex-wrap items-center gap-2">
+        {(
+          [
+            { id: 'ALL' as const, label: `All Orders (${myOrders.length})` },
+            { id: 'ACTIVE' as const, label: `Active Orders (${activeCount})` },
+            { id: 'DELIVERED' as const, label: `Delivered Orders (${deliveredCount})` },
+            { id: 'CANCELLED' as const, label: `Cancelled Orders (${cancelledCount})` },
+          ]
+        ).map((t) => (
           <button
-            key={t}
-            onClick={() => setFilterTab(t)}
-            className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
-              filterTab === t ? 'bg-[#242424] text-white' : 'bg-white text-[#686868] border border-black/8'
+            key={t.id}
+            onClick={() => setFilterTab(t.id)}
+            className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+              filterTab === t.id
+                ? 'bg-[#242424] text-white'
+                : 'bg-white text-[#686868] border border-black/8 hover:border-[#FC4C02]/40'
             }`}
           >
-            {t === 'ALL' ? 'All Orders' : t === 'ACTIVE' ? 'Active' : 'Completed / Cancelled'}
+            {t.label}
           </button>
         ))}
       </div>
 
       {filteredOrders.length === 0 ? (
-        <div className="bg-white rounded-[24px] p-10 text-center border border-black/5">
-          <p className="font-bold text-base">No matching orders for {currentUser.name}</p>
-          <p className="text-sm text-[#686868] mt-1">Place a demo order or confirm a Campus Crave Food Drop to see it here.</p>
+        <div className="bg-white rounded-[24px] p-10 text-center border border-black/5 shadow-sm space-y-3">
+          <div className="w-12 h-12 rounded-2xl bg-[#FFF0E8] text-[#FC4C02] flex items-center justify-center mx-auto">
+            <Receipt size={22} />
+          </div>
+          <p className="font-bold text-base text-[#242424]">
+            {filterTab === 'ALL'
+              ? `No orders yet for ${currentUser.name}`
+              : `No ${filterTab.toLowerCase()} orders found`}
+          </p>
+          <p className="text-sm text-[#686868] max-w-md mx-auto">
+            {filterTab === 'ALL'
+              ? 'Explore affordable campus meals or join a Campus Crave Food Drop to see your orders here.'
+              : 'Switch tabs or place a new campus order to track live status and delivery slots.'}
+          </p>
+          <div className="pt-1 flex justify-center gap-2.5">
+            {filterTab !== 'ALL' && (
+              <button
+                onClick={() => setFilterTab('ALL')}
+                className="px-4 py-2 rounded-xl bg-black/5 text-xs font-bold text-[#242424] cursor-pointer"
+              >
+                Show All Orders
+              </button>
+            )}
+            <button
+              onClick={() => navigate('/discover')}
+              className="px-4 py-2 rounded-xl bg-[#FC4C02] text-white text-xs font-bold cursor-pointer"
+            >
+              Explore Food
+            </button>
+          </div>
         </div>
       ) : (
         <div className="space-y-4">
-          {filteredOrders.map((ord) => (
-            <div
-              key={ord.id}
-              className="bg-white rounded-[22px] p-5 border border-black/5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-            >
-              <div onClick={() => navigate(`/orders/${ord.id}`)} className="cursor-pointer">
-                <div
-                  className={`flex items-center gap-2 text-xs font-bold ${
-                    ord.status === 'CANCELLED' ? 'text-red-600' : 'text-[#16A36A]'
-                  }`}
-                >
-                  <span>#{ord.id}</span>
-                  <span>·</span>
-                  <span>{ord.status.replace(/_/g, ' ')}</span>
+          {filteredOrders.map((ord) => {
+            const canCancelRow =
+              !ord.linkedDropId && (ord.status === 'PLACED' || ord.status === 'PREPARING');
+            return (
+              <div
+                key={ord.id}
+                className="bg-white rounded-[22px] p-5 border border-black/8 shadow-sm space-y-3.5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div onClick={() => navigate(`/orders/${ord.id}`)} className="cursor-pointer min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-mono-num font-bold text-[#242424]">#{ord.id}</span>
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                          ord.status === 'CANCELLED'
+                            ? 'bg-red-50 text-red-600'
+                            : ord.status === 'DELIVERED'
+                              ? 'bg-[#ECFDF5] text-[#16A36A]'
+                              : 'bg-[#FFF0E8] text-[#FC4C02]'
+                        }`}
+                      >
+                        {ord.status.replace(/_/g, ' ')}
+                      </span>
+                      <span className="text-[#686868]">
+                        {new Date(ord.createdAt).toLocaleString('en-IN', {
+                          dateStyle: 'medium',
+                          timeStyle: 'short',
+                        })}
+                      </span>
+                    </div>
+                    <h3 className="font-bold text-base text-[#242424] mt-1.5 hover:text-[#FC4C02] transition-colors">
+                      {ord.restaurantName}
+                    </h3>
+                    <p className="text-xs text-[#686868] mt-1">
+                      {ord.items.map((i) => `${i.quantity} × ${i.name}`).join(', ')}
+                    </p>
+                  </div>
+
+                  <div className="text-right tabular-nums shrink-0">
+                    <p className="text-xs text-[#686868]">Total Paid</p>
+                    <p className="font-extrabold text-lg text-[#242424]">₹{ord.totalAmount}</p>
+                  </div>
                 </div>
-                <h3 className="font-bold text-base text-[#242424] mt-1">{ord.restaurantName}</h3>
-                <p className="text-xs text-[#686868] mt-0.5">
-                  {ord.items.map((i) => `${i.quantity}x ${i.name}`).join(', ')}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                <span className="font-extrabold text-base tabular-nums">₹{ord.totalAmount}</span>
-                {ord.status === 'DELIVERED' && ord.items[0] && (
+
+                {/* Subtotal, Delivery Fee, Slot & Batch Details */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 p-3 rounded-2xl bg-[#FFF8F4] text-xs tabular-nums">
+                  <div>
+                    <p className="text-[#686868]">Item Subtotal</p>
+                    <p className="font-bold text-[#242424]">₹{ord.subtotal}</p>
+                  </div>
+                  <div>
+                    <p className="text-[#686868]">Delivery Fee</p>
+                    <p className="font-bold text-[#242424]">
+                      ₹{ord.deliveryFee ?? 0}
+                      {ord.deliverySavings ? (
+                        <span className="text-[#16A36A] ml-1">(Saved ₹{ord.deliverySavings})</span>
+                      ) : null}
+                    </p>
+                  </div>
+                  {ord.deliverySlotLabel && (
+                    <div>
+                      <p className="text-[#686868]">Delivery Slot</p>
+                      <p className="font-bold text-[#FC4C02]">{ord.deliverySlotLabel}</p>
+                    </div>
+                  )}
+                  {ord.batchId && (
+                    <div>
+                      <p className="text-[#686868]">Campus Crave Batch</p>
+                      <p className="font-bold text-[#242424] font-mono-num">
+                        {ord.batchId} · {ord.batchOrderCount ?? 1}/{ord.batchMaxCapacity ?? 10}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <button
-                    onClick={() =>
-                      openReviewModal(
-                        ord.id,
-                        ord.items[0].menuItemId,
-                        ord.items[0].name,
-                        ord.restaurantName
-                      )
-                    }
-                    className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#ECFDF5] text-[#16A36A] text-xs font-bold cursor-pointer"
+                    onClick={() => navigate(`/orders/${ord.id}`)}
+                    className="text-xs font-bold text-[#FC4C02] hover:underline cursor-pointer"
                   >
-                    <MessageSquare size={13} /> Rate Food
+                    View Order Details →
                   </button>
-                )}
-                <button
-                  onClick={() => handleReorder(ord.id)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#FFF0E8] hover:bg-[#FC4C02] text-[#FC4C02] hover:text-white text-xs font-bold transition-colors cursor-pointer"
-                >
-                  <RotateCcw size={13} /> Reorder
-                </button>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {ord.status === 'DELIVERED' && ord.items[0] && (
+                      <button
+                        onClick={() =>
+                          openReviewModal(
+                            ord.id,
+                            ord.items[0].menuItemId,
+                            ord.items[0].name,
+                            ord.restaurantName
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[#ECFDF5] text-[#16A36A] text-xs font-bold cursor-pointer"
+                      >
+                        <MessageSquare size={13} /> Rate Food
+                      </button>
+                    )}
+                    {canCancelRow && (
+                      <button
+                        onClick={() => void handleCancelOrder(ord.id)}
+                        className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-red-50 text-red-600 text-xs font-bold cursor-pointer"
+                      >
+                        <XCircle size={13} /> Cancel Order
+                      </button>
+                    )}
+                    <button
+                      onClick={() => handleReorder(ord.id)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#FFF0E8] hover:bg-[#FC4C02] text-[#FC4C02] hover:text-white text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      <RotateCcw size={13} /> Reorder
+                    </button>
+                  </div>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

@@ -101,10 +101,22 @@ test.describe('Authentication First, Access Control, Registration & Notification
     await expect(page).toHaveURL(/\/onboarding/);
   });
 
-  test('Forgot password and reset password flows', async ({ page }) => {
+  test('Forgot password and reset password flows', async ({ page, request }) => {
+    const resetEmail = `reset-stu-${Date.now()}@smail.iitm.ac.in`;
+    const reg = await request.post('http://localhost:3000/api/auth/register', {
+      data: {
+        name: 'Reset Flow Student',
+        email: resetEmail,
+        password: 'password123',
+        role: 'STUDENT',
+        campusId: 'iit-madras',
+      },
+    });
+    expect(reg.status()).toBe(201);
+
     await page.goto('/login');
     await page.getByRole('button', { name: 'Forgot password?' }).click();
-    await page.getByPlaceholder('aarav.sharma@smail.iitm.ac.in').fill('aarav.sharma@smail.iitm.ac.in');
+    await page.getByPlaceholder('aarav.sharma@smail.iitm.ac.in').fill(resetEmail);
     await page.getByRole('button', { name: 'Send Recovery Link' }).click();
     await expect(page.locator('body')).toContainText('recovery link generated');
 
@@ -118,6 +130,7 @@ test.describe('Authentication First, Access Control, Registration & Notification
   test('Notifications dropdown scopes alerts to active user & campus', async ({ page }) => {
     await page.goto('/login');
     await page.getByRole('button', { name: 'Aarav Sharma STUDENT' }).click();
+    await expect(page).toHaveURL(/\/home/);
     await page.goto('/campuses');
     await page.getByRole('button', { name: 'Switch to Anna University' }).click();
     await page.goto('/notifications');

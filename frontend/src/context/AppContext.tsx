@@ -119,7 +119,10 @@ interface AppContextValue {
     opts?: { redirectToDashboard?: boolean }
   ) => Promise<{ ok: boolean; user?: DemoUser; error?: string }>;
   signInWithGoogle: () => Promise<void>;
-  signInWithEmail: (email: string, password: string) => Promise<boolean>;
+  signInWithEmail: (
+    email: string,
+    password: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   signUpWithEmail: (input: {
     name: string;
     email: string;
@@ -127,7 +130,7 @@ interface AppContextValue {
     role: UserRole;
     campusId: string;
     collegeIdNumber?: string;
-  }) => Promise<boolean>;
+  }) => Promise<{ ok: boolean; error?: string }>;
   sendPhoneOtp: (phone: string) => Promise<{ ok: boolean; demoOtpHint?: string; error?: string }>;
   verifyPhoneOtp: (input: {
     phone: string;
@@ -139,7 +142,7 @@ interface AppContextValue {
   sendPasswordReset: (email: string) => Promise<boolean>;
   updatePassword: (newPassword: string) => Promise<boolean>;
   resendVerificationEmail: (email: string) => Promise<boolean>;
-  logout: () => Promise<void>;
+  logout: () => Promise<boolean>;
   updateCurrentUserProfile: (patch: Partial<DemoUser>) => Promise<void>;
   // Orders & Coupons
   validateCoupon: (
@@ -153,6 +156,8 @@ interface AppContextValue {
     deliveryAddress: string;
     couponCode?: string;
     paymentMethod?: 'UPI_DEMO' | 'STUDENT_WALLET' | 'PAY_AT_PICKUP';
+    campusCraveCoordinated?: boolean;
+    deliverySlotId?: string;
   }) => Promise<Order | null>;
   updateOrderStatus: (orderId: string, status: OrderStatus) => Promise<boolean>;
   cancelOrder: (orderId: string) => Promise<boolean>;
@@ -190,7 +195,8 @@ interface AppContextValue {
   confirmFoodDropOrder: (
     dropId: string,
     quantity?: number,
-    paymentMethod?: 'UPI_DEMO' | 'STUDENT_WALLET'
+    paymentMethod?: 'UPI_DEMO' | 'STUDENT_WALLET',
+    deliverySlotId?: string
   ) => Promise<boolean>;
   advanceFoodDropPrepStage: (
     dropId: string,
@@ -320,6 +326,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [mongoConnected, setMongoConnected] = useState<boolean>(false);
+  const [serverHealthChecked, setServerHealthChecked] = useState<boolean>(false);
   const [serverDemoEnabled, setServerDemoEnabled] = useState<boolean>(!import.meta.env.PROD);
   const [authUser, setAuthUser] = useState<DemoUser | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
@@ -425,9 +432,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let active = true;
     const bootstrap = async () => {
       const healthRes = await apiClient.getHealth();
-      const demoAllowed = healthRes.ok && healthRes.data ? Boolean(healthRes.data.demoModeEnabled) : !import.meta.env.PROD;
+      const envClientDemoFlag =
+        import.meta.env.VITE_ENABLE_DEMO_LOGIN === 'true' ||
+        import.meta.env.VITE_ENABLE_DEMO_SWITCHER === 'true';
+      const demoAllowed =
+        healthRes.ok && healthRes.data
+          ? Boolean(healthRes.data.demoLoginEnabled ?? healthRes.data.demoModeEnabled)
+          : !import.meta.env.PROD || envClientDemoFlag;
       if (active && healthRes.ok && healthRes.data) {
         setMongoConnected(Boolean(healthRes.data.mongoConnected));
+        setServerDemoEnabled(demoAllowed);
+        setServerHealthChecked(true);
+      } else if (active) {
         setServerDemoEnabled(demoAllowed);
       }
 
@@ -466,12 +482,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
-  // Live SSE realtime subscription for Campus Crave, Orders, Community & Notifications
+  // Live SSE realtime subscription ONLY while authenticated (auto-disconnects on logout)
   useEffect(() => {
+    if (!authUser?.id) return;
     return subscribeToRealtimeStream(selectedCampusId, () => {
       void refreshFromBackend();
     });
-  }, [refreshFromBackend, selectedCampusId]);
+  }, [authUser?.id, refreshFromBackend, selectedCampusId]);
 
   useEffect(() => {
     try {
@@ -503,11 +520,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [ecosystem.campuses, pushToast]
   );
 
-  const isDemoModeEnabled =
-    serverDemoEnabled ||
-    !import.meta.env.PROD ||
-    !mongoConnected ||
-    import.meta.env.VITE_ENABLE_DEMO_SWITCHER === 'true';
+  const isDemoModeEnabled = serverHealthChecked
+    ? serverDemoEnabled
+    : !import.meta.env.PROD ||
+      import.meta.env.VITE_ENABLE_DEMO_LOGIN === 'true' ||
+      import.meta.env.VITE_ENABLE_DEMO_SWITCHER === 'true';
 
   const navigateAfterAuth = useCallback(
     (user: DemoUser) => {
@@ -551,7 +568,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       opts?: { redirectToDashboard?: boolean }
     ): Promise<{ ok: boolean; user?: DemoUser; error?: string }> => {
       if (!isDemoModeEnabled) {
-        const msg = 'Demo switcher is disabled in production mode.';
+        const msg = 'Demo login is disabled in production mode.';
+        pushToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      const target = demoAccounts.find((u) => u.id === userId);
+      if (target && (target.demoPassword || mongoConnected)) {
+        const loginRes = await apiClient.login({
+          email: target.email,
+          password: target.demoPassword || 'demo123',
+        });
+        if (!loginRes.ok || !loginRes.data) {
+          const msg = loginRes.error || 'Demo sign-in failed.';
+          pushToast(msg, 'error');
+          return { ok: false, error: msg };
+        }
+        const hydrated = await hydrateFromAuthSuccess(loginRes.data.user, loginRes.data.token);
+        pushToast(`Signed in as ${hydrated.name} (${hydrated.role.replace(/_/g, ' ')})`, 'info');
+        if (opts?.redirectToDashboard) {
+          navigateAfterAuth(hydrated);
+        }
+        return { ok: true, user: hydrated };
+      }
+      if (mongoConnected) {
+        const msg = 'Demo credentials unavailable for MongoDB login.';
         pushToast(msg, 'error');
         return { ok: false, error: msg };
       }
@@ -568,7 +608,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return { ok: true, user: hydrated };
     },
-    [hydrateFromAuthSuccess, isDemoModeEnabled, navigateAfterAuth, pushToast]
+    [demoAccounts, hydrateFromAuthSuccess, isDemoModeEnabled, mongoConnected, navigateAfterAuth, pushToast]
   );
 
   const signInWithGoogle = useCallback(async () => {
@@ -580,16 +620,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [isDemoModeEnabled, pushToast, switchDemoUser]);
 
   const signInWithEmail = useCallback(
-    async (email: string, password: string): Promise<boolean> => {
+    async (email: string, password: string): Promise<{ ok: boolean; error?: string }> => {
       const res = await apiClient.login({ email, password });
       if (!res.ok || !res.data) {
-        pushToast(res.error || 'Sign-in failed.', 'error');
-        return false;
+        const msg = res.error || 'Sign-in failed.';
+        pushToast(msg, 'error');
+        return { ok: false, error: msg };
       }
       const hydrated = await hydrateFromAuthSuccess(res.data.user, res.data.token);
       pushToast(`Welcome back, ${hydrated.name}!`, 'success');
       navigateAfterAuth(hydrated);
-      return true;
+      return { ok: true };
     },
     [hydrateFromAuthSuccess, navigateAfterAuth, pushToast]
   );
@@ -602,7 +643,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       role: UserRole;
       campusId: string;
       collegeIdNumber?: string;
-    }): Promise<boolean> => {
+    }): Promise<{ ok: boolean; error?: string }> => {
       const safeRole: UserRole =
         input.role === 'RESTAURANT_PARTNER' ? 'RESTAURANT_PARTNER' : 'STUDENT';
       const res = await apiClient.register({
@@ -614,13 +655,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         collegeIdNumber: input.collegeIdNumber,
       });
       if (!res.ok || !res.data) {
-        pushToast(res.error || 'Registration failed.', 'error');
-        return false;
+        const msg = res.error || 'Registration failed.';
+        pushToast(msg, 'error');
+        return { ok: false, error: msg };
       }
       const hydrated = await hydrateFromAuthSuccess(res.data.user, res.data.token);
       pushToast(`Created ${safeRole.replace(/_/g, ' ')} account for ${hydrated.name}!`, 'success');
       navigate(safeRole === 'RESTAURANT_PARTNER' ? '/restaurant/onboarding' : '/onboarding');
-      return true;
+      return { ok: true };
     },
     [hydrateFromAuthSuccess, navigate, pushToast]
   );
@@ -725,16 +767,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [pushToast]
   );
 
-  const logout = useCallback(async () => {
-    await apiClient.logout();
-    setStoredJwtToken(null);
-    setAuthUser(null);
-    setPendingRedirectPath(null);
-    setCart([]);
-    await refreshFromBackend();
-    pushToast('Signed out cleanly.', 'info');
-    navigate('/');
-  }, [navigate, pushToast, refreshFromBackend]);
+  const logout = useCallback(async (): Promise<boolean> => {
+    if (!acquireActionLock('auth:logout')) return false;
+    try {
+      const res = await apiClient.logout();
+      if (!res.ok) {
+        pushToast(
+          res.error ||
+            'Logout failed due to a network or server error. Your server session may still be active.',
+          'error'
+        );
+        return false;
+      }
+      setStoredJwtToken(null);
+      setAuthUser(null);
+      setPendingRedirectPath(null);
+      setPendingCouponCode('');
+      setPendingResetToken(null);
+      setCart([]);
+      setRecentlyViewedIds([]);
+      try {
+        localStorage.removeItem(CART_STORAGE_KEY);
+        localStorage.removeItem(RECENT_VIEWED_KEY);
+      } catch {
+        // Ignore storage cleanup errors
+      }
+      setEcosystem({ ...PUBLIC_PLACEHOLDER_STATE });
+      if (window.location.pathname !== '/') {
+        window.history.replaceState({}, '', '/');
+      }
+      setCurrentPath('/');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      await refreshFromBackend();
+      pushToast('Signed out cleanly.', 'info');
+      return true;
+    } finally {
+      releaseActionLock('auth:logout');
+    }
+  }, [acquireActionLock, pushToast, refreshFromBackend, releaseActionLock]);
 
   const updateCurrentUserProfile = useCallback(
     async (patch: Partial<DemoUser>) => {
@@ -884,11 +954,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       deliveryAddress,
       couponCode,
       paymentMethod = 'UPI_DEMO',
+      campusCraveCoordinated,
+      deliverySlotId,
     }: {
       fulfilmentType: 'DELIVERY' | 'PICKUP';
       deliveryAddress: string;
       couponCode?: string;
       paymentMethod?: 'UPI_DEMO' | 'STUDENT_WALLET' | 'PAY_AT_PICKUP';
+      campusCraveCoordinated?: boolean;
+      deliverySlotId?: string;
     }): Promise<Order | null> => {
       if (!acquireActionLock('place-order')) {
         pushToast('Order submission already in progress...', 'info');
@@ -906,6 +980,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           couponCode,
           paymentMethod,
           campusId: selectedCampusId,
+          campusCraveCoordinated,
+          deliverySlotId,
         });
         if (!res.ok || !res.data || res.data.orders.length === 0) {
           pushToast(res.error || 'Could not place order.', 'error');
@@ -1151,31 +1227,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       dropId: string,
       quantity = 1,
-      _paymentMethod: 'UPI_DEMO' | 'STUDENT_WALLET' = 'UPI_DEMO'
+      _paymentMethod: 'UPI_DEMO' | 'STUDENT_WALLET' = 'UPI_DEMO',
+      deliverySlotId?: string
     ): Promise<boolean> => {
       const lockKey = `confirm-drop:${dropId}`;
       if (!acquireActionLock(lockKey)) return false;
       try {
-        const res = await apiClient.confirmFoodDrop(dropId, quantity);
+        const res = await apiClient.confirmFoodDrop(dropId, quantity, deliverySlotId);
         if (!res.ok || !res.data) {
           pushToast(res.error || 'Could not confirm Food Drop order.', 'error');
           return false;
         }
         await refreshFromBackend();
-        const { drop, justActivated } = res.data;
+        const { drop, justActivated, order } = res.data;
+        const batchSuffix = order?.batchId
+          ? ` · Batch #${order.batchNumber} (${order.batchOrderCount}/10)`
+          : '';
         if (justActivated) {
           pushToast(
-            `Threshold reached (${drop.confirmedCount}/${drop.minOrders})! Deal ACTIVATED!`,
+            `Threshold reached (${drop.confirmedCount}/${drop.minOrders})! Deal ACTIVATED${batchSuffix}!`,
             'success'
           );
         } else if (drop.status === 'ACTIVATED') {
           pushToast(
-            `Confirmed ${quantity}x on activated Food Drop! Simulated payment captured.`,
+            `Confirmed ${quantity}x on activated Food Drop!${batchSuffix}`,
             'success'
           );
         } else {
           pushToast(
-            `Confirmed ${quantity}x! (${drop.confirmedCount}/${drop.minOrders}). Simulated hold placed.`,
+            `Confirmed ${quantity}x! (${drop.confirmedCount}/${drop.minOrders})${batchSuffix}. Simulated hold placed.`,
             'success'
           );
         }

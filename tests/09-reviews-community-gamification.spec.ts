@@ -76,6 +76,7 @@ test.describe('09 - Customer Reviews, Partner Replies, Group Orders & Gamificati
   }) => {
     await page.goto('/login');
     await page.getByRole('button', { name: 'Aarav Sharma STUDENT' }).click();
+    await expect(page).toHaveURL(/\/home/);
 
     // Campus Community: Like, Comment & Checkout Shared Group Order on post-1
     await page.goto('/community');

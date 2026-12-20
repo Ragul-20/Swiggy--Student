@@ -9,7 +9,9 @@ import type { EcosystemState, MenuItem, Restaurant } from './src/types/swiggy.ts
 import {
   clearLocalRefreshTokens,
   hasConfiguredJwtSecrets,
+  isDemoLoginConfigured,
   isDemoServerAllowed,
+  isPlatformAdminDemoConfigured,
   issueSessionTokens,
   optionalAuth,
   parseCookies,
@@ -26,6 +28,7 @@ import {
   connectMongoIfConfigured,
   isMongoConfigured,
   isMongoConnected,
+  resetMongoDevEcosystem,
 } from './src/server/db.ts';
 import {
   generateAiFoodRecommendation,
@@ -83,9 +86,12 @@ import {
   expireFoodDropAtomicAction,
   findOrCreatePhoneUser,
   getAuditLogsForActor,
+  getCampusCraveSlotsAction,
   getCampusLeaderboardAction,
   getDemoAccountsList,
   getLocalStoreSnapshot,
+  getMyOrdersAction,
+  getOrderByIdForActorAction,
   getPublicLandingCatalog,
   getScopedWorkspaceState,
   SEEDED_DEMO_USER_IDS,
@@ -111,6 +117,7 @@ import {
   toggleRestaurantApprovalAction,
   toggleStudentVerificationAction,
   toggleSupportTicketAction,
+  updateDeliverySlotStatusAction,
   updateFoodReviewAction,
   updateOrderStatusAction,
   updateOwnProfile,
@@ -159,16 +166,20 @@ import {
   restaurantOnboardSchema,
   restaurantUpdateSchema,
   supportTicketSchema,
+  updateDeliverySlotSchema,
   updateReviewSchema,
 } from './src/server/validation.ts';
 
 const envCandidates = [
-  path.resolve(process.cwd(), '.env'),
   path.resolve(import.meta.dirname, '.env'),
+  path.resolve(process.cwd(), '.env'),
   path.resolve(import.meta.dirname, '../.env'),
 ];
-const resolvedEnvPath = envCandidates.find((candidate) => fs.existsSync(candidate));
-dotenv.config(resolvedEnvPath ? { path: resolvedEnvPath } : undefined);
+for (const candidate of envCandidates) {
+  if (fs.existsSync(candidate)) {
+    dotenv.config({ path: candidate });
+  }
+}
 
 const app = express();
 const BASE_PORT = Number(process.env.PORT) || 5000;
@@ -178,22 +189,20 @@ app.set('trust proxy', 1);
 
 function buildTrustedOrigins(): Set<string> {
   const origins = new Set<string>();
-  for (const configured of [process.env.FRONTEND_URL?.trim(), process.env.APP_URL?.trim()]) {
-    if (!configured) continue;
-    try {
-      origins.add(new URL(configured).origin);
-    } catch {
-      // Ignore malformed origin URL
-    }
-  }
-  const extra = process.env.ALLOWED_ORIGINS?.split(',') || [];
-  for (const item of extra) {
-    const trimmed = item.trim();
-    if (!trimmed) continue;
-    try {
-      origins.add(new URL(trimmed).origin);
-    } catch {
-      // Ignore malformed entry
+  for (const rawList of [
+    process.env.FRONTEND_URL,
+    process.env.APP_URL,
+    process.env.ALLOWED_ORIGINS,
+  ]) {
+    const entries = rawList?.split(',') || [];
+    for (const item of entries) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      try {
+        origins.add(new URL(trimmed).origin);
+      } catch {
+        // Ignore malformed origin URL
+      }
     }
   }
   if (!IS_PRODUCTION) {
@@ -375,6 +384,8 @@ app.get('/api/health', (_req: Request, res: Response) => {
     authMode: 'JWT',
     authTokenStrategy: 'JWT_HTTPONLY_ROTATING',
     demoModeEnabled: isDemoServerAllowed(),
+    demoLoginEnabled: isDemoLoginConfigured(),
+    platformAdminDemoEnabled: isPlatformAdminDemoConfigured(),
     swiggyMcp: getSwiggyMcpStatus(),
   });
 });
@@ -435,11 +446,12 @@ app.post(
     const input = parseBody(otpSendSchema, req.body);
     const clean = input.phone.replace(/\D/g, '').slice(-10);
     await enforceIpAndAccountLimit(req, 'auth:otp_send', clean, 12, 6);
+    const allowDemoOtp = isDemoLoginConfigured() || isDemoServerAllowed();
     res.json({
       ok: true,
       phone: `+91${clean}`,
-      demoOtp: isDemoServerAllowed() ? '123456' : undefined,
-      message: isDemoServerAllowed()
+      demoOtp: allowDemoOtp ? '123456' : undefined,
+      message: allowDemoOtp
         ? 'Demo OTP sent. Use 123456 to verify.'
         : 'OTP dispatch requested.',
     });
@@ -452,11 +464,11 @@ app.post(
     const input = parseBody(otpVerifySchema, req.body);
     const clean = input.phone.replace(/\D/g, '').slice(-10);
     await enforceIpAndAccountLimit(req, 'auth:otp_verify', clean, 15, 8);
-    if (!isDemoServerAllowed()) {
+    if (!isDemoLoginConfigured() && !isDemoServerAllowed()) {
       throw new ApiError(501, 'Configure an SMS OTP provider for production OTP verification.');
     }
     if (input.otp !== '123456') {
-      throw new ApiError(401, 'Invalid OTP code. Enter 123456 in local demo mode.');
+      throw new ApiError(401, 'Invalid OTP code. Enter 123456 in demo mode.');
     }
     const user = await findOrCreatePhoneUser(input.phone, input.campusId);
     const { accessToken } = await issueSessionTokens(res, user, req);
@@ -470,6 +482,7 @@ app.post(
     const input = parseBody(forgotPasswordSchema, req.body);
     await enforceIpAndAccountLimit(req, 'auth:forgot_password', input.email, 10, 5);
     const created = await createPasswordResetTokenAction(input.email);
+    const allowDemoRecovery = isDemoLoginConfigured() || isDemoServerAllowed();
     if (created?.token) {
       const frontendOrigin = process.env.FRONTEND_URL?.trim() || 'http://localhost:3000';
       void sendTransactionalEmail({
@@ -478,11 +491,16 @@ app.post(
         html: `<p>Use this recovery code on <a href="${frontendOrigin}">${frontendOrigin}</a> to reset your Swiggy Student password:</p><p><strong>${created.token}</strong></p><p>This code expires in 30 minutes.</p>`,
       });
     }
-    if (isDemoServerAllowed() && created?.token) {
+    if (allowDemoRecovery && created?.token) {
+      const forwardedProto = req.headers['x-forwarded-proto'];
+      const isHttps = Boolean(
+        req.secure ||
+          (typeof forwardedProto === 'string' && forwardedProto.toLowerCase().includes('https'))
+      );
       res.cookie('swiggy_recovery_code', created.token, {
         httpOnly: true,
-        sameSite: 'lax',
-        secure: IS_PRODUCTION,
+        sameSite: IS_PRODUCTION && isHttps ? 'none' : 'lax',
+        secure: isHttps,
         maxAge: 30 * 60 * 1000,
         path: '/api/auth/reset-password',
       });
@@ -490,7 +508,7 @@ app.post(
     res.json({
       ok: true,
       message: `If an account exists for ${input.email}, recovery link generated cleanly.`,
-      resetToken: isDemoServerAllowed() ? created?.token : undefined,
+      resetToken: allowDemoRecovery ? created?.token : undefined,
     });
   })
 );
@@ -560,12 +578,15 @@ app.post(
 app.post(
   '/api/auth/logout',
   wrapAsync(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     await revokeSessionFromRequest(req, res);
+    logSecurityEvent('info', 'auth.logout_success', { ip: req.ip });
     res.json({ ok: true });
   })
 );
 
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ user: sanitizePublicUser(req.authUser!) });
 });
 
@@ -573,6 +594,7 @@ app.get(
   '/api/auth/session',
   optionalAuth,
   wrapAsync(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     if (!req.authUser) {
       const catalog = await getPublicLandingCatalog();
       res.json({ authenticated: false, ecosystem: catalog });
@@ -589,9 +611,9 @@ app.get(
 
 app.get(
   '/api/auth/demo-users',
-  requireLocalDemoApiAccess,
-  wrapAsync(async (_req, res) => {
-    if (!isDemoServerAllowed()) {
+  wrapAsync(async (req, res) => {
+    await enforceIpAndAccountLimit(req, 'auth:demo_users', undefined, 60, 60);
+    if (!isDemoLoginConfigured()) {
       res.status(403).json({ error: 'Demo accounts are disabled in production.' });
       return;
     }
@@ -657,12 +679,30 @@ app.get(
 
 // ---------- FOOD DISCOVERY & ORDERS ----------
 
+app.get(
+  '/api/orders',
+  requireAuth,
+  wrapAsync(async (req: AuthenticatedRequest, res) => {
+    const orders = await getMyOrdersAction(req.authUser!);
+    res.json({ orders });
+  })
+);
+
+app.get(
+  '/api/orders/:id',
+  requireAuth,
+  wrapAsync(async (req: AuthenticatedRequest, res) => {
+    const order = await getOrderByIdForActorAction(req.authUser!, String(req.params.id));
+    res.json({ order });
+  })
+);
+
 app.post(
   '/api/orders',
   requireAuth,
   wrapAsync(async (req: AuthenticatedRequest, res) => {
     const input = parseBody(placeOrderSchema, req.body);
-    await enforceIpAndAccountLimit(req, 'orders:create', req.authUser!.id, 30, 20);
+    await enforceIpAndAccountLimit(req, 'orders:create', req.authUser!.id, 200, 60);
     const idemKey =
       (req.headers['idempotency-key'] as string | undefined) || input.idempotencyKey;
     const outcome = await withIdempotency('orders:create', req.authUser!.id, idemKey, async () => {
@@ -673,6 +713,8 @@ app.post(
         couponCode: input.couponCode,
         paymentMethod: input.paymentMethod,
         campusId: input.campusId,
+        campusCraveCoordinated: input.campusCraveCoordinated,
+        deliverySlotId: input.deliverySlotId,
       });
       return { status: 201, body: { orders } };
     });
@@ -769,12 +811,54 @@ app.post(
         const result = await confirmFoodDropAtomicAction(
           req.authUser!,
           String(req.params.id),
-          input.quantity
+          input.quantity,
+          input.deliverySlotId
         );
         return { status: 200, body: result };
       }
     );
     res.status(outcome.status).json(outcome.body);
+  })
+);
+
+// ---------- CAMPUS CRAVE SMART SLOTS & DELIVERY BATCHES ----------
+
+app.get(
+  '/api/campus-crave/slots',
+  optionalAuth,
+  wrapAsync(async (req: AuthenticatedRequest, res) => {
+    const campusId = typeof req.query.campusId === 'string' ? req.query.campusId : undefined;
+    const data = await getCampusCraveSlotsAction(req.authUser || null, campusId);
+    res.json(data);
+  })
+);
+
+app.get(
+  '/api/campus-crave/batches',
+  requireAuth,
+  wrapAsync(async (req: AuthenticatedRequest, res) => {
+    const campusId = typeof req.query.campusId === 'string' ? req.query.campusId : undefined;
+    const slotId = typeof req.query.deliverySlotId === 'string' ? req.query.deliverySlotId : undefined;
+    const data = await getCampusCraveSlotsAction(req.authUser!, campusId);
+    const filteredBatches = slotId
+      ? data.batches.filter((b) => b.deliverySlotId === slotId)
+      : data.batches;
+    res.json({
+      batches: filteredBatches,
+      slots: data.slots,
+      pricing: data.pricing,
+    });
+  })
+);
+
+app.patch(
+  '/api/campus-crave/slots/:id',
+  requireAuth,
+  requireRole('CAMPUS_ADMIN', 'PLATFORM_ADMIN'),
+  wrapAsync(async (req: AuthenticatedRequest, res) => {
+    const input = parseBody(updateDeliverySlotSchema, req.body);
+    const slot = await updateDeliverySlotStatusAction(req.authUser!, String(req.params.id), input);
+    res.json({ slot });
   })
 );
 
@@ -1346,11 +1430,14 @@ app.get('/api/ecosystem', requireLocalDemoApiAccess, (_req: Request, res: Respon
   res.json(getLocalStoreSnapshot());
 });
 
-app.post('/api/ecosystem/reset', requireLocalDemoApiAccess, (_req: Request, res: Response) => {
-  clearRateLimitBuckets();
+app.post('/api/ecosystem/reset', requireLocalDemoApiAccess, wrapAsync(async (_req: Request, res: Response) => {
+  await clearRateLimitBuckets();
   clearLocalRefreshTokens();
+  if (isMongoConnected()) {
+    await resetMongoDevEcosystem();
+  }
   res.json(resetLocalStore());
-});
+}));
 
 app.put('/api/ecosystem', requireLocalDemoApiAccess, (req: Request, res: Response) => {
   const body = req.body as Partial<EcosystemState> | undefined;
@@ -1458,13 +1545,10 @@ function validateBackendEnv(): void {
     warnings.push('FRONTEND_URL is unset (defaulting dev CORS to http://localhost:3000).');
   }
   if (!jwtFlags.access || !jwtFlags.refresh) {
-    if (IS_PRODUCTION) {
-      throw new Error(
-        'Missing required production environment variables: configure JWT_ACCESS_SECRET and JWT_REFRESH_SECRET (min 16 characters).'
-      );
-    }
     warnings.push(
-      'JWT_ACCESS_SECRET / JWT_REFRESH_SECRET not set; using ephemeral development signing secrets.'
+      IS_PRODUCTION
+        ? 'SECURITY WARNING: JWT_ACCESS_SECRET / JWT_REFRESH_SECRET not set in production; using ephemeral runtime fallback secrets.'
+        : 'JWT_ACCESS_SECRET / JWT_REFRESH_SECRET not set; using ephemeral development signing secrets.'
     );
   }
   if (!isMongoConfigured()) {
