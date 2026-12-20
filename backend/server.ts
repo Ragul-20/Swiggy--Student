@@ -1,4 +1,4 @@
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import helmet from 'helmet';
@@ -232,7 +232,7 @@ app.use(
   })
 );
 
-app.use((req, res, next) => {
+app.use((req: Request, res: Response, next: NextFunction) => {
   const origin = req.headers.origin;
   const isTrustedOrigin = origin ? trustedOrigins.has(origin) : false;
 
@@ -262,7 +262,7 @@ app.use((req, res, next) => {
 // Dish image uploads support base64 up to ~3.5MB; all other JSON routes bounded at 2MB
 const uploadJsonParser = express.json({ limit: '4mb' });
 const defaultJsonParser = express.json({ limit: '2mb' });
-app.use((req, res, next) => {
+app.use((req: Request, res: Response, next: NextFunction) => {
   if (req.path === '/api/uploads/dish-image') {
     uploadJsonParser(req, res, next);
   } else {
@@ -283,7 +283,7 @@ function parseBody<T>(schema: z.ZodType<T>, raw: unknown): T {
 }
 
 async function enforceIpAndAccountLimit(
-  req: express.Request,
+  req: Request,
   scope: string,
   accountKey: string | undefined,
   ipLimit: number,
@@ -317,9 +317,9 @@ async function enforceIpAndAccountLimit(
 }
 
 function requireLocalDemoApiAccess(
-  req: express.Request,
-  res: express.Response,
-  next: express.NextFunction
+  req: Request,
+  res: Response,
+  next: NextFunction
 ) {
   const demoExplicitlyEnabled = process.env.ALLOW_DEMO_ECOSYSTEM_API === 'true';
 
@@ -356,14 +356,14 @@ function requireLocalDemoApiAccess(
 }
 
 const wrapAsync =
-  (fn: (req: AuthenticatedRequest, res: express.Response) => Promise<unknown>) =>
-    (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) => {
+  (fn: (req: AuthenticatedRequest, res: Response) => Promise<unknown>) =>
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
       void fn(req, res).catch(next);
     };
 
 // ---------- HEALTH & REALTIME STREAM ----------
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     ok: true,
     geminiConfigured: isGeminiConfigured(),
@@ -379,7 +379,7 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.get('/api/realtime/events', optionalAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/realtime/events', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   const campusId =
     typeof req.query.campusId === 'string'
       ? req.query.campusId
@@ -565,7 +565,7 @@ app.post(
   })
 );
 
-app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   res.json({ user: sanitizePublicUser(req.authUser!) });
 });
 
@@ -1292,7 +1292,7 @@ app.post(
 
 // ---------- OFFICIAL SWIGGY MCP & GEMINI AI ROUTES ----------
 
-app.get('/api/mcp/status', (_req, res) => {
+app.get('/api/mcp/status', (_req: Request, res: Response) => {
   res.json(getSwiggyMcpStatus());
 });
 
@@ -1342,17 +1342,17 @@ app.post(
 
 // ---------- LOCAL DEMO ECOSYSTEM RESET & SYNC (DEV / TEST ONLY) ----------
 
-app.get('/api/ecosystem', requireLocalDemoApiAccess, (_req, res) => {
+app.get('/api/ecosystem', requireLocalDemoApiAccess, (_req: Request, res: Response) => {
   res.json(getLocalStoreSnapshot());
 });
 
-app.post('/api/ecosystem/reset', requireLocalDemoApiAccess, (_req, res) => {
+app.post('/api/ecosystem/reset', requireLocalDemoApiAccess, (_req: Request, res: Response) => {
   clearRateLimitBuckets();
   clearLocalRefreshTokens();
   res.json(resetLocalStore());
 });
 
-app.put('/api/ecosystem', requireLocalDemoApiAccess, (req, res) => {
+app.put('/api/ecosystem', requireLocalDemoApiAccess, (req: Request, res: Response) => {
   const body = req.body as Partial<EcosystemState> | undefined;
   if (
     !body ||
@@ -1388,9 +1388,9 @@ app.put('/api/ecosystem', requireLocalDemoApiAccess, (req, res) => {
 app.use(
   (
     err: unknown,
-    req: express.Request,
-    res: express.Response,
-    _next: express.NextFunction
+    req: Request,
+    res: Response,
+    _next: NextFunction
   ) => {
     if (err instanceof ApiError) {
       if (err.status >= 401 && err.status <= 403) {
@@ -1502,7 +1502,7 @@ async function startServer() {
   validateBackendEnv();
   await connectMongoIfConfigured();
 
-  app.get('/', (_req, res) => {
+  app.get('/', (_req: Request, res: Response) => {
     res.json({
       service: 'Swiggy Student Backend API',
       ok: true,
@@ -1511,7 +1511,7 @@ async function startServer() {
     });
   });
 
-  app.use((_req, res) => {
+  app.use((_req: Request, res: Response) => {
     res.status(404).json({ error: 'API route not found.' });
   });
 

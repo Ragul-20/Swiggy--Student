@@ -1,4 +1,4 @@
-import type express from 'express';
+import type { NextFunction, Request, Response } from 'express';
 
 const REDACT_KEYS = new Set([
   'password',
@@ -85,9 +85,9 @@ export function hasUnsafeNoSqlKey(value: unknown, depth = 0): string | null {
 }
 
 export function rejectNoSqlInjection(
-  req: express.Request,
-  res: express.Response,
-  next: express.NextFunction
+  req: Request,
+  res: Response,
+  next: NextFunction
 ): void {
   const unsafeBody = hasUnsafeNoSqlKey(req.body);
   const unsafeQuery = hasUnsafeNoSqlKey(req.query);
@@ -146,7 +146,7 @@ export function isSafeMediaUrl(rawUrl: string | undefined): boolean {
 }
 
 export function createCsrfOriginGuard(trustedOrigins: Set<string>) {
-  return (req: express.Request, res: express.Response, next: express.NextFunction): void => {
+  return (req: Request, res: Response, next: NextFunction): void => {
     const method = req.method.toUpperCase();
     if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
       next();

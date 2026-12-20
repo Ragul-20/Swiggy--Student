@@ -1,16 +1,16 @@
-import type express from 'express';
+import type { Request, Response } from 'express';
 
 interface SseClient {
   id: string;
-  res: express.Response;
+  res: Response;
   campusId?: string;
 }
 
 const clients = new Map<string, SseClient>();
 
 export function registerRealtimeClient(
-  req: express.Request,
-  res: express.Response,
+  req: Request,
+  res: Response,
   campusId?: string
 ): void {
   const clientId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;

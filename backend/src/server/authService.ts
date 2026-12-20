@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import type express from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import type { DemoUser, UserRole } from '../types/swiggy.ts';
 import { hashPassword, isMongoConnected, verifyPassword } from './db.ts';
@@ -20,7 +20,7 @@ export interface JwtPayload {
   typ?: 'access';
 }
 
-export interface AuthenticatedRequest extends express.Request {
+export interface AuthenticatedRequest extends Request {
   authUser?: DemoUser;
   authToken?: string;
 }
@@ -155,7 +155,7 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return result;
 }
 
-export function extractTokenFromRequest(req: express.Request): string | null {
+export function extractTokenFromRequest(req: Request): string | null {
   const authHeader = req.headers.authorization;
   if (authHeader && /^Bearer\s+/i.test(authHeader)) {
     const token = authHeader.replace(/^Bearer\s+/i, '').trim();
@@ -166,7 +166,7 @@ export function extractTokenFromRequest(req: express.Request): string | null {
   return null;
 }
 
-export function extractRefreshTokenFromRequest(req: express.Request): string | null {
+export function extractRefreshTokenFromRequest(req: Request): string | null {
   const cookies = parseCookies(req.headers.cookie);
   if (cookies[REFRESH_COOKIE_NAME]) return cookies[REFRESH_COOKIE_NAME];
   const bodyToken =
@@ -176,7 +176,7 @@ export function extractRefreshTokenFromRequest(req: express.Request): string | n
   return bodyToken || null;
 }
 
-function getCookieSecurityFlags(req?: express.Request) {
+function getCookieSecurityFlags(req?: Request) {
   const isProd = process.env.NODE_ENV === 'production';
   const forwardedProto = req?.headers['x-forwarded-proto'];
   const isHttps = Boolean(
@@ -192,7 +192,7 @@ function getCookieSecurityFlags(req?: express.Request) {
   };
 }
 
-export function setAuthCookie(res: express.Response, token: string, req?: express.Request): void {
+export function setAuthCookie(res: Response, token: string, req?: Request): void {
   const flags = getCookieSecurityFlags(req);
   res.cookie(ACCESS_COOKIE_NAME, token, {
     ...flags,
@@ -201,7 +201,7 @@ export function setAuthCookie(res: express.Response, token: string, req?: expres
   });
 }
 
-export function setRefreshCookie(res: express.Response, refreshToken: string, req?: express.Request): void {
+export function setRefreshCookie(res: Response, refreshToken: string, req?: Request): void {
   const flags = getCookieSecurityFlags(req);
   res.cookie(REFRESH_COOKIE_NAME, refreshToken, {
     ...flags,
@@ -210,7 +210,7 @@ export function setRefreshCookie(res: express.Response, refreshToken: string, re
   });
 }
 
-export function clearAuthCookie(res: express.Response, req?: express.Request): void {
+export function clearAuthCookie(res: Response, req?: Request): void {
   const flags = getCookieSecurityFlags(req);
   res.clearCookie(ACCESS_COOKIE_NAME, { ...flags, path: '/' });
   res.clearCookie(REFRESH_COOKIE_NAME, { ...flags, path: '/api/auth' });
@@ -233,9 +233,9 @@ async function storeRefreshRecord(record: LocalRefreshRecord): Promise<void> {
 }
 
 export async function issueSessionTokens(
-  res: express.Response,
+  res: Response,
   user: DemoUser,
-  req?: express.Request,
+  req?: Request,
   existingFamilyId?: string
 ): Promise<{ accessToken: string; refreshToken: string; familyId: string }> {
   const accessToken = signAuthToken(user);
@@ -298,7 +298,7 @@ export async function revokeAllUserSessions(userId: string): Promise<void> {
   }
 }
 
-export async function revokeSessionFromRequest(req: express.Request, res: express.Response): Promise<void> {
+export async function revokeSessionFromRequest(req: Request, res: Response): Promise<void> {
   const rawRefresh = extractRefreshTokenFromRequest(req);
   if (rawRefresh) {
     const hash = hashOpaqueToken(rawRefresh);
@@ -314,8 +314,8 @@ export async function revokeSessionFromRequest(req: express.Request, res: expres
 }
 
 export async function rotateRefreshSession(
-  req: express.Request,
-  res: express.Response
+  req: Request,
+  res: Response
 ): Promise<{ user: DemoUser; accessToken: string; refreshToken: string } | null> {
   const rawRefresh = extractRefreshTokenFromRequest(req);
   if (!rawRefresh) return null;
@@ -435,8 +435,8 @@ export async function resolveUserById(userId: string): Promise<DemoUser | null> 
 
 export async function requireAuth(
   req: AuthenticatedRequest,
-  res: express.Response,
-  next: express.NextFunction
+  res: Response,
+  next: NextFunction
 ): Promise<void> {
   const token = extractTokenFromRequest(req);
   if (!token) {
@@ -460,8 +460,8 @@ export async function requireAuth(
 
 export async function optionalAuth(
   req: AuthenticatedRequest,
-  _res: express.Response,
-  next: express.NextFunction
+  _res: Response,
+  next: NextFunction
 ): Promise<void> {
   const token = extractTokenFromRequest(req);
   if (token) {
@@ -478,7 +478,7 @@ export async function optionalAuth(
 }
 
 export function requireRole(...roles: UserRole[]) {
-  return (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void => {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
     if (!req.authUser) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
