@@ -1,6 +1,20 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type APIRequestContext } from '@playwright/test';
 
 const BASE = 'http://localhost:3000';
+
+async function loginSeededUser(request: APIRequestContext, email: string, userId: string): Promise<string> {
+  const loginRes = await request.post(`${BASE}/api/auth/login`, {
+    data: { email, password: process.env.DEMO_ACCOUNT_PASSWORD || 'demo123' },
+  });
+  if (loginRes.status() === 200) {
+    return (await loginRes.json()).token;
+  }
+  const demoRes = await request.post(`${BASE}/api/auth/demo-login`, {
+    data: { userId },
+  });
+  expect(demoRes.status()).toBe(200);
+  return (await demoRes.json()).token;
+}
 
 test.describe('12 - My Orders Navbar, Isolation, Filters, Details & Actions', () => {
   test.beforeEach(async ({ request }) => {
@@ -28,17 +42,8 @@ test.describe('12 - My Orders Navbar, Isolation, Filters, Details & Actions', ()
   test('Separate student accounts see isolated order histories & cross-student order detail is forbidden (403)', async ({
     request,
   }) => {
-    const aaravLogin = await request.post(`${BASE}/api/auth/login`, {
-      data: { email: 'aarav.sharma@smail.iitm.ac.in', password: 'demo123' },
-    });
-    expect(aaravLogin.status()).toBe(200);
-    const { token: aaravToken } = await aaravLogin.json();
-
-    const diyaLogin = await request.post(`${BASE}/api/auth/login`, {
-      data: { email: 'diya.nair@smail.iitm.ac.in', password: 'demo123' },
-    });
-    expect(diyaLogin.status()).toBe(200);
-    const { token: diyaToken } = await diyaLogin.json();
+    const aaravToken = await loginSeededUser(request, 'aarav.sharma@smail.iitm.ac.in', 'stu-a');
+    const diyaToken = await loginSeededUser(request, 'diya.nair@smail.iitm.ac.in', 'stu-b');
 
     // Aarav places a fresh Campus Crave coordinated order
     const aaravOrderRes = await request.post(`${BASE}/api/orders`, {
@@ -139,5 +144,60 @@ test.describe('12 - My Orders Navbar, Isolation, Filters, Details & Actions', ()
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByLabel('Toggle Menu').click();
     await expect(page.getByRole('button', { name: 'My Orders' }).first()).toBeVisible();
+  });
+
+  test('Students can cancel Food Drop orders (linkedDropId) and READY_FOR_PICKUP orders from My Orders', async ({
+    page,
+    request,
+  }) => {
+    const aaravToken = await loginSeededUser(request, 'aarav.sharma@smail.iitm.ac.in', 'stu-a');
+    const partnerToken = await loginSeededUser(request, 'partner@nizambiryani.demo', 'rest-partner-1');
+
+    // Confirm an open Food Drop as Aarav -> creates linkedDropId order
+    const confirmRes = await request.post(`${BASE}/api/food-drops/drop-1/confirm`, {
+      headers: { Authorization: `Bearer ${aaravToken}` },
+      data: { quantity: 1, deliverySlotId: 'slot-iit-madras-12-13' },
+    });
+    expect(confirmRes.status()).toBe(200);
+    const { order: dropOrder } = await confirmRes.json();
+    expect(dropOrder.linkedDropId).toBe('drop-1');
+
+    // Also advance a regular order to READY_FOR_PICKUP -> must still be cancellable
+    const regOrderRes = await request.post(`${BASE}/api/orders`, {
+      headers: { Authorization: `Bearer ${aaravToken}` },
+      data: {
+        items: [{ menuItemId: 'item-1', quantity: 1 }],
+        fulfilmentType: 'DELIVERY',
+        deliveryAddress: 'Cauvery Hostel',
+        deliverySlotId: 'slot-iit-madras-13-14',
+      },
+    });
+    expect(regOrderRes.status()).toBe(201);
+    const readyOrder = (await regOrderRes.json()).orders[0];
+    const advRes = await request.patch(`${BASE}/api/orders/${readyOrder.id}/status`, {
+      headers: { Authorization: `Bearer ${partnerToken}` },
+      data: { status: 'READY_FOR_PICKUP' },
+    });
+    expect(advRes.status()).toBe(200);
+
+    // Log in via UI, open My Orders -> Active Orders -> Cancel the READY_FOR_PICKUP order and Food Drop order
+    await page.goto('/login');
+    await page.getByRole('button', { name: 'Aarav Sharma STUDENT' }).click();
+    await expect(page).toHaveURL(/\/home/);
+    await page.goto('/orders');
+    await page.getByRole('button', { name: /Active Orders/ }).click();
+
+    await expect(page.locator('body')).toContainText(`#${dropOrder.id}`);
+    await expect(page.locator('body')).toContainText(`#${readyOrder.id}`);
+
+    // Cancel both from My Orders
+    const cancelBtns = page.getByRole('button', { name: 'Cancel Order' });
+    expect(await cancelBtns.count()).toBeGreaterThanOrEqual(2);
+    await cancelBtns.first().click();
+    await expect(page.locator('body')).toContainText('Cancelled');
+    await page.getByRole('button', { name: 'Cancel Order' }).first().click();
+    await page.getByRole('button', { name: /Cancelled Orders/ }).click();
+    await expect(page.locator('body')).toContainText(`#${dropOrder.id}`);
+    await expect(page.locator('body')).toContainText(`#${readyOrder.id}`);
   });
 });

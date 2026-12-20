@@ -3,6 +3,8 @@ import {
   AlertCircle,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Compass,
   Database,
   Flame,
@@ -12,6 +14,7 @@ import {
   Phone,
   ShieldCheck,
   Sparkles,
+  Store,
   TicketPercent,
   Users,
   Wallet,
@@ -19,6 +22,7 @@ import {
 } from 'lucide-react';
 import { DishVisual } from '../components/DishVisual.tsx';
 import { useApp } from '../context/AppContext.tsx';
+import { apiClient } from '../lib/api.ts';
 import type { DietaryPreference, UserRole } from '../types/swiggy.ts';
 
 export const LoginPage: React.FC<{
@@ -57,7 +61,37 @@ export const LoginPage: React.FC<{
   const [role, setRole] = useState<'STUDENT' | 'RESTAURANT_PARTNER'>(defaultRole);
   const [campusId, setCampusId] = useState(selectedCampusId);
   const [collegeIdNumber, setCollegeIdNumber] = useState('');
+  const [restaurantDetailsOpen, setRestaurantDetailsOpen] = useState(defaultRole === 'RESTAURANT_PARTNER');
+  const [restaurantName, setRestaurantName] = useState('');
+  const [restaurantCuisines, setRestaurantCuisines] = useState('South Indian, Biryani, Meals');
+  const [restaurantIsPureVeg, setRestaurantIsPureVeg] = useState(false);
+  const [restaurantPriceForTwo, setRestaurantPriceForTwo] = useState(180);
+  const [restaurantTagline, setRestaurantTagline] = useState('');
+  const [restaurantHours, setRestaurantHours] = useState('9:00 AM – 11:00 PM');
+  const [servedCampusIds, setServedCampusIds] = useState<string[]>([selectedCampusId]);
+  const [campusDropdownOpen, setCampusDropdownOpen] = useState(true);
   const [phone, setPhone] = useState('');
+
+  useEffect(() => {
+    if (role === 'RESTAURANT_PARTNER') {
+      setRestaurantDetailsOpen(true);
+      setCampusDropdownOpen(true);
+    }
+  }, [role]);
+
+  useEffect(() => {
+    setServedCampusIds((prev) => (prev.includes(campusId) ? prev : [campusId, ...prev]));
+  }, [campusId]);
+
+  const toggleServedCampus = (id: string) => {
+    setServedCampusIds((prev) => {
+      if (prev.includes(id)) {
+        // Keep at least one delivery campus checked
+        return prev.length > 1 ? prev.filter((x) => x !== id) : prev;
+      }
+      return [...prev, id];
+    });
+  };
   const [otp, setOtp] = useState('');
   const [otpSent, setOtpSent] = useState(false);
   const [demoOtpHint, setDemoOtpHint] = useState<string | null>(null);
@@ -87,11 +121,16 @@ export const LoginPage: React.FC<{
     setFormError(null);
     setMode('signin');
     setAuthMethod('email');
-    const demoPass = account.demoPassword || 'demo123';
-    setEmail(account.email);
-    setPassword(demoPass);
     setSubmittingDemoId(account.id);
     try {
+      let demoPass = account.demoPassword;
+      if (!demoPass) {
+        const fresh = await apiClient.getDemoUsers();
+        demoPass = fresh.data?.users?.find((u) => u.id === account.id)?.demoPassword;
+      }
+      demoPass = demoPass || 'demo123';
+      setEmail(account.email);
+      setPassword(demoPass);
       const res = await signInWithEmail(account.email, demoPass);
       if (!res.ok) {
         setFormError(
@@ -149,8 +188,20 @@ export const LoginPage: React.FC<{
           email,
           password,
           role,
-          campusId,
+          campusId: role === 'RESTAURANT_PARTNER' ? servedCampusIds[0] || campusId : campusId,
           collegeIdNumber,
+          restaurantDetails:
+            role === 'RESTAURANT_PARTNER' && restaurantName.trim().length >= 2
+              ? {
+                  restaurantName: restaurantName.trim(),
+                  cuisines: restaurantCuisines.trim(),
+                  isPureVeg: restaurantIsPureVeg,
+                  priceForTwo: restaurantPriceForTwo,
+                  tagline: restaurantTagline.trim(),
+                  operatingHours: restaurantHours.trim(),
+                  servedCampusIds,
+                }
+              : undefined,
         });
         if (res.ok && email) {
           setVerificationSentTo(email.trim().toLowerCase());
@@ -387,7 +438,7 @@ export const LoginPage: React.FC<{
                       className="w-full px-3.5 py-2.5 rounded-xl border border-black/15 text-sm focus:outline-none focus:border-[#FC4C02]"
                     />
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className={role === 'STUDENT' ? 'grid grid-cols-2 gap-3' : ''}>
                     <div>
                       <label className="block text-xs font-bold text-[#242424] mb-1">Account Type</label>
                       <select
@@ -399,20 +450,22 @@ export const LoginPage: React.FC<{
                         <option value="RESTAURANT_PARTNER">Restaurant Partner</option>
                       </select>
                     </div>
-                    <div>
-                      <label className="block text-xs font-bold text-[#242424] mb-1">Campus</label>
-                      <select
-                        value={campusId}
-                        onChange={(e) => setCampusId(e.target.value)}
-                        className="w-full px-3 py-2.5 rounded-xl border border-black/15 text-xs font-semibold bg-white focus:outline-none"
-                      >
-                        {ecosystem.campuses.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.collegeName}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                    {role === 'STUDENT' && (
+                      <div>
+                        <label className="block text-xs font-bold text-[#242424] mb-1">Campus</label>
+                        <select
+                          value={campusId}
+                          onChange={(e) => setCampusId(e.target.value)}
+                          className="w-full px-3 py-2.5 rounded-xl border border-black/15 text-xs font-semibold bg-white focus:outline-none"
+                        >
+                          {ecosystem.campuses.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.collegeName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
                 </>
               )}
@@ -494,7 +547,7 @@ export const LoginPage: React.FC<{
                       className="w-full px-3.5 py-2.5 rounded-xl border border-black/15 text-sm focus:outline-none focus:border-[#FC4C02]"
                     />
                   </div>
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className={role === 'STUDENT' ? 'grid grid-cols-2 gap-3' : ''}>
                     <div>
                       <label className="block text-xs font-bold text-[#242424] mb-1">Account Type</label>
                       <select
@@ -506,22 +559,24 @@ export const LoginPage: React.FC<{
                         <option value="RESTAURANT_PARTNER">Restaurant Partner</option>
                       </select>
                     </div>
-                    <div>
-                      <label className="block text-xs font-bold text-[#242424] mb-1">Campus</label>
-                      <select
-                        value={campusId}
-                        onChange={(e) => setCampusId(e.target.value)}
-                        className="w-full px-3 py-2.5 rounded-xl border border-black/15 text-xs font-semibold bg-white focus:outline-none"
-                      >
-                        {ecosystem.campuses.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.collegeName}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                    {role === 'STUDENT' && (
+                      <div>
+                        <label className="block text-xs font-bold text-[#242424] mb-1">Campus</label>
+                        <select
+                          value={campusId}
+                          onChange={(e) => setCampusId(e.target.value)}
+                          className="w-full px-3 py-2.5 rounded-xl border border-black/15 text-xs font-semibold bg-white focus:outline-none"
+                        >
+                          {ecosystem.campuses.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.collegeName}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
-                  {role === 'STUDENT' && (
+                  {role === 'STUDENT' ? (
                     <div>
                       <label className="block text-xs font-bold text-[#242424] mb-1">
                         College Roll / ID (Simulated Verification)
@@ -533,6 +588,153 @@ export const LoginPage: React.FC<{
                         placeholder="e.g. CS23B042"
                         className="w-full px-3.5 py-2.5 rounded-xl border border-black/15 text-sm focus:outline-none focus:border-[#FC4C02]"
                       />
+                    </div>
+                  ) : (
+                    <div className="rounded-2xl border border-[#FC4C02]/25 bg-[#FFF8F4] overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setRestaurantDetailsOpen((v) => !v)}
+                        aria-expanded={restaurantDetailsOpen}
+                        className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-bold text-[#242424] cursor-pointer hover:bg-[#FFF0E8]/70 transition-colors"
+                      >
+                        <span className="inline-flex items-center gap-1.5 text-[#FC4C02]">
+                          <Store size={14} /> Restaurant Details
+                        </span>
+                        {restaurantDetailsOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                      </button>
+
+                      {restaurantDetailsOpen && (
+                        <div className="px-3.5 pb-3.5 pt-2 border-t border-[#FC4C02]/15 space-y-2.5">
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#242424] mb-1">
+                              Restaurant / Kitchen Name
+                            </label>
+                            <input
+                              type="text"
+                              value={restaurantName}
+                              onChange={(e) => setRestaurantName(e.target.value)}
+                              placeholder="e.g. Chettinad Hostel Express"
+                              className="w-full px-3 py-2 rounded-xl border border-black/15 bg-white text-xs focus:outline-none focus:border-[#FC4C02]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#242424] mb-1">
+                              Cuisines (comma-separated)
+                            </label>
+                            <input
+                              type="text"
+                              value={restaurantCuisines}
+                              onChange={(e) => setRestaurantCuisines(e.target.value)}
+                              placeholder="e.g. Biryani, South Indian, Snacks"
+                              className="w-full px-3 py-2 rounded-xl border border-black/15 bg-white text-xs focus:outline-none focus:border-[#FC4C02]"
+                            />
+                          </div>
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="block text-[11px] font-bold text-[#242424] mb-1">
+                                Dietary Type
+                              </label>
+                              <select
+                                value={restaurantIsPureVeg ? 'VEG' : 'ALL'}
+                                onChange={(e) => setRestaurantIsPureVeg(e.target.value === 'VEG')}
+                                className="w-full px-2.5 py-2 rounded-xl border border-black/15 bg-white text-xs font-semibold focus:outline-none focus:border-[#FC4C02]"
+                              >
+                                <option value="ALL">Veg &amp; Non-Veg</option>
+                                <option value="VEG">Pure Veg</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-[#242424] mb-1">
+                                Price for Two (₹)
+                              </label>
+                              <input
+                                type="number"
+                                min={40}
+                                max={5000}
+                                value={restaurantPriceForTwo}
+                                onChange={(e) => setRestaurantPriceForTwo(Number(e.target.value) || 180)}
+                                className="w-full px-2.5 py-2 rounded-xl border border-black/15 bg-white text-xs tabular-nums focus:outline-none focus:border-[#FC4C02]"
+                              />
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="block text-[11px] font-bold text-[#242424] mb-1">
+                                Tagline / Landmark
+                              </label>
+                              <input
+                                type="text"
+                                value={restaurantTagline}
+                                onChange={(e) => setRestaurantTagline(e.target.value)}
+                                placeholder="Near Gajendra Gate"
+                                className="w-full px-2.5 py-2 rounded-xl border border-black/15 bg-white text-xs focus:outline-none focus:border-[#FC4C02]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-[#242424] mb-1">
+                                Operating Hours
+                              </label>
+                              <input
+                                type="text"
+                                value={restaurantHours}
+                                onChange={(e) => setRestaurantHours(e.target.value)}
+                                placeholder="9 AM – 11 PM"
+                                className="w-full px-2.5 py-2 rounded-xl border border-black/15 bg-white text-xs focus:outline-none focus:border-[#FC4C02]"
+                              />
+                            </div>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-[#242424] mb-1">
+                              Deliver to Campuses (Select Campuses)
+                            </label>
+                            <div className="rounded-xl border border-black/15 bg-white overflow-hidden">
+                              <button
+                                type="button"
+                                onClick={() => setCampusDropdownOpen((v) => !v)}
+                                aria-expanded={campusDropdownOpen}
+                                className="w-full px-3 py-2 flex items-center justify-between text-xs font-semibold text-[#242424] cursor-pointer hover:bg-[#FFF8F4]"
+                              >
+                                <span className="truncate">
+                                  {servedCampusIds.length === 0
+                                    ? 'Choose delivery campuses'
+                                    : `${servedCampusIds.length} campus${servedCampusIds.length > 1 ? 'es' : ''} selected (${ecosystem.campuses
+                                        .filter((c) => servedCampusIds.includes(c.id))
+                                        .map((c) => c.collegeName)
+                                        .join(', ')})`}
+                                </span>
+                                {campusDropdownOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                              </button>
+                              {campusDropdownOpen && (
+                                <div className="border-t border-black/10 px-3 py-2 space-y-1.5 max-h-36 overflow-y-auto bg-[#FFF8F4]/50">
+                                  {ecosystem.campuses.map((c) => {
+                                    const checked = servedCampusIds.includes(c.id);
+                                    return (
+                                      <label
+                                        key={c.id}
+                                        className="flex items-center justify-between gap-2 text-xs font-medium text-[#242424] cursor-pointer py-0.5"
+                                      >
+                                        <span className="inline-flex items-center gap-2">
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={() => toggleServedCampus(c.id)}
+                                            className="accent-[#FC4C02] w-4 h-4 rounded cursor-pointer"
+                                          />
+                                          <span>{c.collegeName}</span>
+                                        </span>
+                                        <span className="text-[10px] text-[#686868]">{c.city}</span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <p className="text-[10px] text-[#686868]">
+                            Fill Restaurant Name to create your kitchen now, or leave blank to set it up in Partner Onboarding.
+                          </p>
+                        </div>
+                      )}
                     </div>
                   )}
                 </>
@@ -902,6 +1104,7 @@ export const StudentDashboardPage: React.FC = () => {
     ecosystem,
     navigate,
     addToCart,
+    cancelOrder,
     searchQuery,
     setSearchQuery,
   } = useApp();
@@ -1136,24 +1339,39 @@ export const StudentDashboardPage: React.FC = () => {
             </button>
           </div>
           <div className="divide-y divide-black/5">
-            {myOrders.slice(0, 3).map((ord) => (
-              <div
-                key={ord.id}
-                onClick={() => navigate(`/orders/${ord.id}`)}
-                className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 cursor-pointer hover:bg-[#FFF8F4] px-2 rounded-xl"
-              >
-                <div>
-                  <p className="font-bold text-sm text-[#242424]">{ord.restaurantName}</p>
-                  <p className="text-xs text-[#686868]">
-                    {ord.items.map((i) => `${i.quantity}x ${i.name}`).join(', ')}
-                  </p>
+            {myOrders.slice(0, 3).map((ord) => {
+              const canCancel = ord.status !== 'DELIVERED' && ord.status !== 'CANCELLED';
+              return (
+                <div
+                  key={ord.id}
+                  onClick={() => navigate(`/orders/${ord.id}`)}
+                  className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 cursor-pointer hover:bg-[#FFF8F4] px-2 rounded-xl"
+                >
+                  <div>
+                    <p className="font-bold text-sm text-[#242424]">{ord.restaurantName}</p>
+                    <p className="text-xs text-[#686868]">
+                      {ord.items.map((i) => `${i.quantity}x ${i.name}`).join(', ')}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3 text-xs tabular-nums">
+                    <span className="font-semibold text-[#16A36A]">{ord.status.replace(/_/g, ' ')}</span>
+                    <span className="font-extrabold text-sm text-[#242424]">₹{ord.totalAmount}</span>
+                    {canCancel && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void cancelOrder(ord.id);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 font-bold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
                 </div>
-                <div className="flex items-center gap-4 text-xs tabular-nums">
-                  <span className="font-semibold text-[#16A36A]">{ord.status.replace('_', ' ')}</span>
-                  <span className="font-extrabold text-sm text-[#242424]">₹{ord.totalAmount}</span>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

@@ -467,7 +467,18 @@ export const RestaurantOnboardingPage: React.FC = () => {
   const { ecosystem, selectedCampusId, registerRestaurantPartner, navigate } = useApp();
   const [name, setName] = useState('');
   const [campusId, setCampusId] = useState(selectedCampusId);
+  const [servedCampusIds, setServedCampusIds] = useState<string[]>([selectedCampusId]);
+  const [campusDropdownOpen, setCampusDropdownOpen] = useState(true);
   const [cuisines, setCuisines] = useState('South Indian, Biryani, Combos');
+
+  const toggleServedCampus = (id: string) => {
+    setServedCampusIds((prev) => {
+      if (prev.includes(id)) {
+        return prev.length > 1 ? prev.filter((x) => x !== id) : prev;
+      }
+      return [...prev, id];
+    });
+  };
   const [pickupEstimate, setPickupEstimate] = useState('10 mins pickup');
   const [priceForTwo, setPriceForTwo] = useState(160);
   const [isPureVeg, setIsPureVeg] = useState(false);
@@ -480,6 +491,7 @@ export const RestaurantOnboardingPage: React.FC = () => {
     registerRestaurantPartner({
       name,
       campusId,
+      servedCampusIds,
       cuisines: cuisines.split(',').map((s) => s.trim()).filter(Boolean),
       isPureVeg,
       pickupEstimate,
@@ -520,7 +532,11 @@ export const RestaurantOnboardingPage: React.FC = () => {
               <label className="block text-xs font-bold text-[#242424] mb-1">Primary Campus</label>
               <select
                 value={campusId}
-                onChange={(e) => setCampusId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setCampusId(nextId);
+                  setServedCampusIds((prev) => (prev.includes(nextId) ? prev : [nextId, ...prev]));
+                }}
                 className="w-full px-4 py-2.5 rounded-xl border border-black/15 text-sm bg-white"
               >
                 {ecosystem.campuses.map((c) => (
@@ -538,6 +554,44 @@ export const RestaurantOnboardingPage: React.FC = () => {
                 onChange={(e) => setCuisines(e.target.value)}
                 className="w-full px-4 py-2.5 rounded-xl border border-black/15 text-sm"
               />
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-[#242424] mb-1">
+              Add Campuses for Delivery (Checkboxes)
+            </label>
+            <div className="rounded-xl border border-black/15 bg-white overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setCampusDropdownOpen((v) => !v)}
+                aria-expanded={campusDropdownOpen}
+                className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-semibold text-[#242424] cursor-pointer hover:bg-[#FFF8F4]"
+              >
+                <span>
+                  {servedCampusIds.length} campus{servedCampusIds.length > 1 ? 'es' : ''} selected (
+                  {ecosystem.campuses
+                    .filter((c) => servedCampusIds.includes(c.id))
+                    .map((c) => c.collegeName)
+                    .join(', ')}
+                  )
+                </span>
+                <span>{campusDropdownOpen ? '▲' : '▼'}</span>
+              </button>
+              {campusDropdownOpen && (
+                <div className="border-t border-black/10 px-4 py-2.5 grid grid-cols-1 sm:grid-cols-3 gap-2 bg-[#FFF8F4]/60">
+                  {ecosystem.campuses.map((c) => (
+                    <label key={c.id} className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={servedCampusIds.includes(c.id)}
+                        onChange={() => toggleServedCampus(c.id)}
+                        className="accent-[#FC4C02] w-4 h-4"
+                      />
+                      <span>{c.collegeName}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

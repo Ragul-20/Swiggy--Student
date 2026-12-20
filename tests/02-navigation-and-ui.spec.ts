@@ -18,7 +18,7 @@ const STUDENT_ROUTES = [
   { path: '/cart', heading: 'Your student cart is empty' },
   { path: '/orders', heading: 'Order History' },
   { path: '/ai-assistant', heading: 'Your personal food buddy' },
-  { path: '/campus-crave', heading: 'Your campus wants it.' },
+  { path: '/campus-crave', heading: 'Campus Crave' },
   { path: '/student-pass', heading: 'Aarav Sharma' },
   { path: '/community', heading: 'Hostel Food Groups, Events & Polls' },
   { path: '/budget', heading: 'Eat better. Spend smarter.' },

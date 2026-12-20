@@ -36,7 +36,7 @@ test.describe('Campus Crave, Student Pass & Smart Student Budget', () => {
     // Increase qty in modal from 1 to 2 so 18 + 2 = 20
     await page.locator('.fixed button').filter({ has: page.locator('svg.lucide-plus') }).click();
     await expect(page.locator('body')).toContainText('ACTIVATES the group deal immediately');
-    await page.getByRole('button', { name: /Hold ₹220 & Confirm/ }).click();
+    await page.getByRole('button', { name: /Hold ₹260 & Confirm/ }).click();
 
     await expect(page.locator('body')).toContainText('ACTIVATED');
     await expect(page.locator('body')).toContainText('20 / 20 confirmed orders');
@@ -52,10 +52,10 @@ test.describe('Campus Crave, Student Pass & Smart Student Budget', () => {
     // Aarav confirms 1 plate on drop-1 (18 -> 19/20, SIMULATED_HELD)
     await page.goto('/campus-crave/drop-1');
     await page.getByRole('button', { name: /Confirm Order · ₹110/ }).click();
-    await page.getByRole('button', { name: /Hold ₹110 & Confirm/ }).click();
+    await page.getByRole('button', { name: /Hold ₹150 & Confirm/ }).click();
 
     await page.goto('/budget');
-    await expect(page.locator('p.text-2xl.font-extrabold.text-\\[\\#FC4C02\\]')).toHaveText('₹530');
+    await expect(page.locator('p.text-2xl.font-extrabold.text-\\[\\#FC4C02\\]')).toHaveText('₹570');
 
     // Trigger Expiry Refund Rule
     await page.goto('/campus-crave/drop-1');

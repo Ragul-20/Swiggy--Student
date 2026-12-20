@@ -130,6 +130,15 @@ interface AppContextValue {
     role: UserRole;
     campusId: string;
     collegeIdNumber?: string;
+    restaurantDetails?: {
+      restaurantName?: string;
+      cuisines?: string;
+      isPureVeg?: boolean;
+      priceForTwo?: number;
+      tagline?: string;
+      operatingHours?: string;
+      servedCampusIds?: string[];
+    };
   }) => Promise<{ ok: boolean; error?: string }>;
   sendPhoneOtp: (phone: string) => Promise<{ ok: boolean; demoOtpHint?: string; error?: string }>;
   verifyPhoneOtp: (input: {
@@ -255,6 +264,7 @@ interface AppContextValue {
   registerRestaurantPartner: (input: {
     name: string;
     campusId: string;
+    servedCampusIds?: string[];
     cuisines: string[];
     isPureVeg: boolean;
     pickupEstimate: string;
@@ -643,6 +653,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       role: UserRole;
       campusId: string;
       collegeIdNumber?: string;
+      restaurantDetails?: {
+        restaurantName?: string;
+        cuisines?: string;
+        isPureVeg?: boolean;
+        priceForTwo?: number;
+        tagline?: string;
+        operatingHours?: string;
+        servedCampusIds?: string[];
+      };
     }): Promise<{ ok: boolean; error?: string }> => {
       const safeRole: UserRole =
         input.role === 'RESTAURANT_PARTNER' ? 'RESTAURANT_PARTNER' : 'STUDENT';
@@ -653,6 +672,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         campusId: input.campusId,
         role: safeRole,
         collegeIdNumber: input.collegeIdNumber,
+        restaurantDetails: input.restaurantDetails,
       });
       if (!res.ok || !res.data) {
         const msg = res.error || 'Registration failed.';
@@ -661,7 +681,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       const hydrated = await hydrateFromAuthSuccess(res.data.user, res.data.token);
       pushToast(`Created ${safeRole.replace(/_/g, ' ')} account for ${hydrated.name}!`, 'success');
-      navigate(safeRole === 'RESTAURANT_PARTNER' ? '/restaurant/onboarding' : '/onboarding');
+      navigate(
+        safeRole === 'RESTAURANT_PARTNER'
+          ? hydrated.restaurantId
+            ? '/restaurant/dashboard'
+            : '/restaurant/onboarding'
+          : '/onboarding'
+      );
       return { ok: true };
     },
     [hydrateFromAuthSuccess, navigate, pushToast]
@@ -1023,16 +1049,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const cancelOrder = useCallback(
     async (orderId: string): Promise<boolean> => {
-      const res = await apiClient.cancelOrder(orderId);
-      if (!res.ok) {
-        pushToast(res.error || 'Failed to cancel order.', 'error');
-        return false;
+      if (!acquireActionLock(`cancel-order:${orderId}`)) return false;
+      try {
+        const res = await apiClient.cancelOrder(orderId);
+        if (!res.ok) {
+          pushToast(res.error || 'Failed to cancel order.', 'error');
+          return false;
+        }
+        const cancelledOrder = res.data?.order;
+        if (cancelledOrder) {
+          setEcosystem((prev) => ({
+            ...prev,
+            orders: prev.orders.map((o) => (o.id === orderId ? cancelledOrder : o)),
+          }));
+        }
+        await refreshFromBackend();
+        pushToast(`Order #${orderId} cancelled. Simulated refund reflected in Smart Budget.`, 'info');
+        return true;
+      } finally {
+        releaseActionLock(`cancel-order:${orderId}`);
       }
-      await refreshFromBackend();
-      pushToast(`Order #${orderId} cancelled. Simulated refund reflected in Smart Budget.`, 'info');
-      return true;
     },
-    [pushToast, refreshFromBackend]
+    [acquireActionLock, pushToast, refreshFromBackend, releaseActionLock]
   );
 
   const redeemRewardPoints = useCallback(
@@ -1720,6 +1758,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (input: {
       name: string;
       campusId: string;
+      servedCampusIds?: string[];
       cuisines: string[];
       isPureVeg: boolean;
       pickupEstimate: string;
@@ -1727,10 +1766,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       tagline: string;
       studentOfferBadge: string;
     }): Promise<boolean> => {
+      const mergedServed = Array.from(
+        new Set([input.campusId, ...(input.servedCampusIds || [])])
+      );
       const res = await apiClient.onboardRestaurant({
         name: input.name,
         campusId: input.campusId,
-        servedCampusIds: [input.campusId],
+        servedCampusIds: mergedServed,
         cuisines: input.cuisines.length > 0 ? input.cuisines : ['Indian Meals'],
         deliveryEstimate: '20–28 mins (Demo)',
         pickupEstimate: input.pickupEstimate.trim() || '12 mins pickup',

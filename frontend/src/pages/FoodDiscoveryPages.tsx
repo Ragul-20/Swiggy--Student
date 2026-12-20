@@ -23,6 +23,7 @@ import {
 import { DishVisual } from '../components/DishVisual.tsx';
 import { useApp } from '../context/AppContext.tsx';
 import { apiClient, uploadDishImage } from '../lib/api.ts';
+import { previewSlotSplitPricing } from '../lib/deliveryFee.ts';
 import type { FoodReview, MenuAddon, Order } from '../types/swiggy.ts';
 
 export const DiscoverPage: React.FC<{ restaurantsOnly?: boolean }> = ({ restaurantsOnly = false }) => {
@@ -319,6 +320,9 @@ export const DiscoverPage: React.FC<{ restaurantsOnly?: boolean }> = ({ restaura
                         <p className="text-xs text-[#686868] mt-0.5 line-clamp-1">{item.restaurantName}</p>
                         <p className="text-xs text-[#686868] mt-1.5 line-clamp-2 leading-relaxed">
                           {item.description}
+                        </p>
+                        <p className="text-[11px] font-semibold text-[#16A36A] mt-2">
+                          ₹40 delivery · splits equally per slot
                         </p>
                       </div>
                     </div>
@@ -703,36 +707,41 @@ export const FoodDetailPage: React.FC<{ itemId: string }> = ({ itemId }) => {
             )}
           </div>
 
-          <div className="mt-6 pt-5 border-t border-black/8 flex items-center justify-between gap-4">
-            <div className="tabular-nums">
-              <span className="text-2xl font-extrabold text-[#242424]">
-                ₹{(item.price + addonUnitCost) * qty}
-              </span>
-              <span className="text-xs text-[#686868] line-through ml-2">
-                ₹{(item.originalPrice + addonUnitCost) * qty}
-              </span>
-            </div>
-            <div className="flex items-center gap-3">
-              <div className="inline-flex items-center gap-2 bg-[#FFF8F4] border border-black/10 rounded-xl px-3 py-2 text-sm font-bold tabular-nums">
-                <button onClick={() => setQty((q) => Math.max(1, q - 1))} className="cursor-pointer">
-                  <Minus size={15} />
-                </button>
-                <span>{qty}</span>
-                <button onClick={() => setQty((q) => Math.min(10, q + 1))} className="cursor-pointer">
-                  <Plus size={15} />
+          <div className="mt-6 pt-5 border-t border-black/8 space-y-2">
+            <div className="flex items-center justify-between gap-4">
+              <div className="tabular-nums">
+                <span className="text-2xl font-extrabold text-[#242424]">
+                  ₹{(item.price + addonUnitCost) * qty}
+                </span>
+                <span className="text-xs text-[#686868] line-through ml-2">
+                  ₹{(item.originalPrice + addonUnitCost) * qty}
+                </span>
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="inline-flex items-center gap-2 bg-[#FFF8F4] border border-black/10 rounded-xl px-3 py-2 text-sm font-bold tabular-nums">
+                  <button onClick={() => setQty((q) => Math.max(1, q - 1))} className="cursor-pointer">
+                    <Minus size={15} />
+                  </button>
+                  <span>{qty}</span>
+                  <button onClick={() => setQty((q) => Math.min(10, q + 1))} className="cursor-pointer">
+                    <Plus size={15} />
+                  </button>
+                </div>
+                <button
+                  disabled={!item.isAvailable}
+                  onClick={() => {
+                    addToCart(item, qty, selectedAddons);
+                    navigate('/cart');
+                  }}
+                  className="px-5 py-2.5 rounded-xl bg-[#FC4C02] hover:bg-[#E9440A] text-white text-sm font-bold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {item.isAvailable ? 'Add to Cart' : 'Unavailable'}
                 </button>
               </div>
-              <button
-                disabled={!item.isAvailable}
-                onClick={() => {
-                  addToCart(item, qty, selectedAddons);
-                  navigate('/cart');
-                }}
-                className="px-5 py-2.5 rounded-xl bg-[#FC4C02] hover:bg-[#E9440A] text-white text-sm font-bold transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                {item.isAvailable ? 'Add to Cart' : 'Unavailable'}
-              </button>
             </div>
+            <p className="text-xs font-medium text-[#16A36A]">
+              + ₹40 delivery charge (automatically splits equally if other students join the same slot)
+            </p>
           </div>
         </div>
       </div>
@@ -850,7 +859,7 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
 
   const [couponInput, setCouponInput] = useState(pendingCouponCode || '');
   const [appliedCoupon, setAppliedCoupon] = useState<{ code: string; discount: number; message: string } | null>(null);
-  const [fulfilmentMode, setFulfilmentMode] = useState<'PICKUP' | 'DELIVERY' | 'CRAVE_BATCH'>('PICKUP');
+  const [fulfilmentMode, setFulfilmentMode] = useState<'PICKUP' | 'DELIVERY' | 'CRAVE_BATCH'>('DELIVERY');
   const [selectedSlotId, setSelectedSlotId] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<'UPI_DEMO' | 'STUDENT_WALLET' | 'PAY_AT_PICKUP'>('UPI_DEMO');
   const [address, setAddress] = useState(
@@ -930,9 +939,24 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
 
   const discountAmount = appliedCoupon?.code ? appliedCoupon.discount : 0;
   const isCraveBatchMode = fulfilmentMode === 'CRAVE_BATCH';
-  const cravingDeliveryFee = isCraveBatchMode ? pricing.campusCraveDeliveryFee : 0;
-  const cravingDeliverySavings = isCraveBatchMode ? pricing.potentialSavings : 0;
-  const finalTotal = Math.max(0, cartSubtotal - discountAmount) + cravingDeliveryFee;
+  const baseDeliveryFee = pricing.regularDeliveryFee || 40;
+  const activeSlotPreview = selectedSlotId
+    ? previewSlotSplitPricing({
+        slotId: selectedSlotId,
+        campusBatches,
+        baseFee: baseDeliveryFee,
+      })
+    : {
+        openBatch: null,
+        existingStudents: 0,
+        projectedStudents: 1,
+        alreadyInOpenBatch: false,
+        deliveryFee: baseDeliveryFee,
+        savings: 0,
+      };
+  const deliveryFeeAmount = activeSlotPreview.deliveryFee;
+  const deliverySavingsAmount = activeSlotPreview.savings;
+  const finalTotal = Math.max(0, cartSubtotal - discountAmount) + deliveryFeeAmount;
 
   const handleConfirmOrder = async () => {
     setPlacing(true);
@@ -942,8 +966,8 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
       deliveryAddress: address,
       couponCode: appliedCoupon?.code || undefined,
       paymentMethod,
-      campusCraveCoordinated: isCraveBatchMode,
-      deliverySlotId: isCraveBatchMode ? selectedSlotId || undefined : undefined,
+      campusCraveCoordinated: isCraveBatchMode || Boolean(selectedSlotId),
+      deliverySlotId: selectedSlotId || undefined,
     });
     setPlacing(false);
     if (created) {
@@ -1048,20 +1072,6 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
               <button
                 type="button"
                 onClick={() => {
-                  setFulfilmentMode('PICKUP');
-                  setAddress(selectedCampus.pickupHubs[0] || 'Main Campus Hub');
-                }}
-                className={`p-3 rounded-xl border text-left text-xs font-bold cursor-pointer ${
-                  fulfilmentMode === 'PICKUP'
-                    ? 'bg-[#FFF0E8] border-[#FC4C02] text-[#FC4C02]'
-                    : 'bg-[#FFF8F4] border-black/8 text-[#242424]'
-                }`}
-              >
-                Shared Campus Pickup (Zero Fee)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
                   setFulfilmentMode('DELIVERY');
                   setAddress(currentUser.hostelBlock || selectedCampus.hostels[0] || 'Hostel Gate');
                 }}
@@ -1071,7 +1081,7 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
                     : 'bg-[#FFF8F4] border-black/8 text-[#242424]'
                 }`}
               >
-                Hostel Gate Delivery (Demo)
+                Hostel Gate Slot Delivery (₹{baseDeliveryFee} split equally)
               </button>
               <button
                 type="button"
@@ -1085,39 +1095,48 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
                     : 'bg-[#FFF8F4] border-black/8 text-[#242424]'
                 }`}
               >
-                Campus Crave Smart Batch (₹{pricing.campusCraveDeliveryFee} · Save ₹{pricing.potentialSavings})
+                Campus Crave Smart Batch (Split ₹{baseDeliveryFee} per slot)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setFulfilmentMode('PICKUP');
+                  setAddress(selectedCampus.pickupHubs[0] || 'Main Campus Hub');
+                }}
+                className={`p-3 rounded-xl border text-left text-xs font-bold cursor-pointer ${
+                  fulfilmentMode === 'PICKUP'
+                    ? 'bg-[#FFF0E8] border-[#FC4C02] text-[#FC4C02]'
+                    : 'bg-[#FFF8F4] border-black/8 text-[#242424]'
+                }`}
+              >
+                Campus Hub Slot Drop (Split ₹{baseDeliveryFee} per slot)
               </button>
             </div>
-            {isCraveBatchMode && (
+            {campusSlots.length > 0 && (
               <div className="bg-[#FFF8F4] rounded-2xl p-4 border border-[#FC4C02]/20 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="text-xs font-bold text-[#242424]">
-                      Select Lunch Delivery Slot ({selectedCampus.collegeName})
+                      Select Delivery Slot ({selectedCampus.collegeName})
                     </p>
                     <p className="text-[11px] text-[#686868]">
-                      Automatically joins an open batch (max 10 orders/batch) — no group invite needed.
+                      Base ₹{baseDeliveryFee} delivery charge splits equally across students who order in the same slot (max 10/batch).
                     </p>
                   </div>
                   <span className="text-[11px] font-bold text-[#16A36A] bg-[#ECFDF5] px-2.5 py-1 rounded-full">
-                    ₹0 Subscription
+                    Equal Slot Split
                   </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {campusSlots.map((slot) => {
                     const disabled = isSlotDisabled(slot);
-                    const slotBatches = campusBatches
-                      .filter((b) => b.deliverySlotId === slot.id)
-                      .sort((a, b) => b.batchNumber - a.batchNumber);
-                    const openBatch =
-                      slotBatches.find((b) => b.status === 'OPEN' && b.orderCount < 10) || slotBatches[0];
-                    const nextNum = openBatch
-                      ? openBatch.orderCount >= 10
-                        ? openBatch.batchNumber + 1
-                        : openBatch.batchNumber
-                      : 1;
-                    const currCount = openBatch && openBatch.orderCount < 10 ? openBatch.orderCount : 0;
-                    const remaining = 10 - currCount;
+                    const slotPreview = previewSlotSplitPricing({
+                      slotId: slot.id,
+                      campusBatches,
+                      baseFee: baseDeliveryFee,
+                    });
+                    const batchNum = slotPreview.openBatch ? slotPreview.openBatch.batchNumber : 1;
+                    const currOrders = slotPreview.openBatch ? slotPreview.openBatch.orderCount : 0;
 
                     return (
                       <button
@@ -1134,13 +1153,17 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-extrabold text-[#242424]">{slot.label}</span>
                           <span className="text-[11px] font-bold text-[#FC4C02] tabular-nums">
-                            {slot.confirmedOrdersCount} orders
+                            {slotPreview.alreadyInOpenBatch
+                              ? '₹0 extra (in batch)'
+                              : `₹${slotPreview.deliveryFee} delivery`}
                           </span>
                         </div>
                         <p className="text-[11px] text-[#686868] mt-1 tabular-nums">
                           {disabled
                             ? 'Slot expired / unavailable'
-                            : `Batch #${nextNum} (${currCount}/10) · ${remaining} spots left`}
+                            : slotPreview.existingStudents > 0
+                              ? `${slotPreview.existingStudents} student${slotPreview.existingStudents > 1 ? 's' : ''} in Batch #${batchNum} (${currOrders}/10) · Splits to ₹${slotPreview.deliveryFee}`
+                              : `Batch #${batchNum} (0/10) · ₹${baseDeliveryFee} solo (₹20 if 1 more joins)`}
                         </p>
                       </button>
                     );
@@ -1243,25 +1266,26 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
               <span>Student Discount</span>
               <span>−₹{discountAmount}</span>
             </div>
-            {isCraveBatchMode ? (
-              <>
-                <div className="flex justify-between text-[#686868]">
-                  <span>Regular Delivery Fee</span>
-                  <span className="line-through">₹{pricing.regularDeliveryFee}</span>
-                </div>
-                <div className="flex justify-between text-[#242424] font-semibold">
-                  <span>Campus Crave Delivery Fee</span>
-                  <span>₹{cravingDeliveryFee}</span>
-                </div>
-                <div className="flex justify-between text-[#16A36A] font-bold">
-                  <span>Potential Student Savings</span>
-                  <span>₹{cravingDeliverySavings}</span>
-                </div>
-              </>
-            ) : (
-              <div className="flex justify-between text-[#686868]">
-                <span>Campus Handling (Demo)</span>
-                <span>₹0</span>
+            <div className="flex justify-between text-[#686868]">
+              <span>Base Delivery Charge</span>
+              <span className={deliveryFeeAmount < baseDeliveryFee ? 'line-through' : ''}>
+                ₹{baseDeliveryFee}
+              </span>
+            </div>
+            <div className="flex justify-between text-[#242424] font-semibold">
+              <span>
+                {activeSlotPreview.alreadyInOpenBatch
+                  ? `Delivery Fee (Already split in Batch #${activeSlotPreview.openBatch?.batchNumber})`
+                  : activeSlotPreview.projectedStudents > 1
+                    ? `Split Delivery Charge (÷ ${activeSlotPreview.projectedStudents} students)`
+                    : 'Delivery Charge (1 student in slot)'}
+              </span>
+              <span>₹{deliveryFeeAmount}</span>
+            </div>
+            {deliverySavingsAmount > 0 && (
+              <div className="flex justify-between text-[#16A36A] font-bold">
+                <span>Slot Split Savings</span>
+                <span>₹{deliverySavingsAmount}</span>
               </div>
             )}
             <div className="flex justify-between font-extrabold text-lg text-[#242424] pt-2 border-t border-black/8">
@@ -1271,9 +1295,9 @@ export const CartAndCheckoutPage: React.FC<{ isCheckout?: boolean }> = ({ isChec
           </div>
 
           <p className="text-[11px] text-[#686868] bg-[#FFF8F4] p-3 rounded-xl leading-relaxed">
-            {isCraveBatchMode
-              ? `${pricingLabel}. No real money charged in hackathon prototype.`
-              : 'Simulated Checkout: No real money is charged. Confirming updates your Smart Student Budget dashboard immediately.'}
+            {activeSlotPreview.projectedStudents > 1
+              ? `Equal Slot Split: ₹${baseDeliveryFee} delivery charge is split equally across ${activeSlotPreview.projectedStudents} students in this slot (${pricingLabel}).`
+              : `Every order carries a ₹${baseDeliveryFee} base delivery charge. If another student orders in this same slot, the charge splits equally (₹20 each for 2, ₹13 for 3, ₹10 for 4) and earlier orders automatically update!`}
           </p>
 
           <button
@@ -1304,6 +1328,7 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
   const [detailOrder, setDetailOrder] = useState<Order | null>(null);
   const [loadingOrders, setLoadingOrders] = useState<boolean>(true);
   const [ordersError, setOrdersError] = useState<string>('');
+  const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(null);
   const [reviewTarget, setReviewTarget] = useState<{
     orderId: string;
     menuItemId: string;
@@ -1586,9 +1611,29 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
   };
 
   const handleCancelOrder = async (ordId: string) => {
-    const ok = await cancelOrder(ordId);
-    if (ok) {
-      await fetchOrdersFromApi();
+    if (cancellingOrderId) return;
+    setCancellingOrderId(ordId);
+    try {
+      const ok = await cancelOrder(ordId);
+      if (ok) {
+        setDetailOrder((prev) =>
+          prev && prev.id === ordId
+            ? { ...prev, status: 'CANCELLED', paymentStatus: 'SIMULATED_REFUNDED' }
+            : prev
+        );
+        setOrdersData((prev) =>
+          prev
+            ? prev.map((o) =>
+                o.id === ordId
+                  ? { ...o, status: 'CANCELLED', paymentStatus: 'SIMULATED_REFUNDED' }
+                  : o
+              )
+            : prev
+        );
+        await fetchOrdersFromApi();
+      }
+    } finally {
+      setCancellingOrderId(null);
     }
   };
 
@@ -1597,8 +1642,7 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
     const currentStepIdx = steps.indexOf(activeOrder.status as (typeof steps)[number]);
     const isCancelled = activeOrder.status === 'CANCELLED';
     const canCancel =
-      !activeOrder.linkedDropId &&
-      (activeOrder.status === 'PLACED' || activeOrder.status === 'PREPARING');
+      activeOrder.status !== 'DELIVERED' && activeOrder.status !== 'CANCELLED';
 
     return (
       <div className="max-w-[760px] mx-auto px-4 sm:px-6 py-10 space-y-6">
@@ -1764,20 +1808,28 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
               <span>Discount {activeOrder.couponCode ? `(${activeOrder.couponCode})` : ''}</span>
               <span>−₹{activeOrder.discount}</span>
             </div>
-            {activeOrder.campusCraveCoordinated && (
+            {(activeOrder.regularDeliveryFee !== undefined || activeOrder.deliveryFee !== undefined) && (
               <>
                 <div className="flex justify-between text-[#686868]">
-                  <span>Regular Delivery Fee</span>
-                  <span className="line-through">₹{activeOrder.regularDeliveryFee ?? 40}</span>
+                  <span>Base Delivery Charge</span>
+                  <span className={(activeOrder.deliverySavings ?? 0) > 0 ? 'line-through' : ''}>
+                    ₹{activeOrder.regularDeliveryFee ?? activeOrder.deliveryFee ?? 40}
+                  </span>
                 </div>
                 <div className="flex justify-between text-[#242424] font-semibold">
-                  <span>Campus Crave Delivery Fee</span>
-                  <span>₹{activeOrder.deliveryFee ?? 10}</span>
+                  <span>
+                    {(activeOrder.deliverySplitCount ?? 1) > 1
+                      ? `Split Delivery Charge (÷ ${activeOrder.deliverySplitCount} students)`
+                      : 'Delivery Charge'}
+                  </span>
+                  <span>₹{activeOrder.deliveryFee ?? activeOrder.regularDeliveryFee ?? 40}</span>
                 </div>
-                <div className="flex justify-between text-[#16A36A] font-bold">
-                  <span>Potential Student Savings (Prototype Pricing)</span>
-                  <span>₹{activeOrder.deliverySavings ?? 30}</span>
-                </div>
+                {(activeOrder.deliverySavings ?? 0) > 0 && (
+                  <div className="flex justify-between text-[#16A36A] font-bold">
+                    <span>Slot Split Savings</span>
+                    <span>₹{activeOrder.deliverySavings}</span>
+                  </div>
+                )}
               </>
             )}
             <div className="flex justify-between font-extrabold text-base text-[#242424] pt-2">
@@ -1801,10 +1853,13 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
             </button>
             {canCancel && (
               <button
+                type="button"
+                disabled={cancellingOrderId === activeOrder.id}
                 onClick={() => void handleCancelOrder(activeOrder.id)}
-                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-red-50 text-red-600 text-xs font-bold cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold cursor-pointer disabled:opacity-60"
               >
-                <XCircle size={14} /> Cancel Order
+                <XCircle size={14} />{' '}
+                {cancellingOrderId === activeOrder.id ? 'Cancelling...' : 'Cancel Order'}
               </button>
             )}
           </div>
@@ -1892,7 +1947,7 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
         <div className="space-y-4">
           {filteredOrders.map((ord) => {
             const canCancelRow =
-              !ord.linkedDropId && (ord.status === 'PLACED' || ord.status === 'PREPARING');
+              ord.status !== 'DELIVERED' && ord.status !== 'CANCELLED';
             return (
               <div
                 key={ord.id}
@@ -1944,6 +1999,9 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
                     <p className="text-[#686868]">Delivery Fee</p>
                     <p className="font-bold text-[#242424]">
                       ₹{ord.deliveryFee ?? 0}
+                      {(ord.deliverySplitCount ?? 1) > 1 && (
+                        <span className="text-[#FC4C02] ml-1">(÷{ord.deliverySplitCount})</span>
+                      )}
                       {ord.deliverySavings ? (
                         <span className="text-[#16A36A] ml-1">(Saved ₹{ord.deliverySavings})</span>
                       ) : null}
@@ -1990,10 +2048,13 @@ export const OrdersPage: React.FC<{ orderId?: string }> = ({ orderId }) => {
                     )}
                     {canCancelRow && (
                       <button
+                        type="button"
+                        disabled={cancellingOrderId === ord.id}
                         onClick={() => void handleCancelOrder(ord.id)}
-                        className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-red-50 text-red-600 text-xs font-bold cursor-pointer"
+                        className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-600 text-xs font-bold cursor-pointer disabled:opacity-60"
                       >
-                        <XCircle size={13} /> Cancel Order
+                        <XCircle size={13} />{' '}
+                        {cancellingOrderId === ord.id ? 'Cancelling...' : 'Cancel Order'}
                       </button>
                     )}
                     <button

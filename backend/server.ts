@@ -105,6 +105,7 @@ import {
   recordAuditLog,
   redeemRewardPointsAtomicAction,
   referFriendBonusAction,
+  refreshLocalDemoPasswords,
   registerUserAccount,
   replaceLocalStore,
   replyToFoodReviewAction,
@@ -1418,6 +1419,7 @@ app.post(
       weeklyRemainingBudget: input.weeklyRemainingBudget,
       fallbackMenu: localSnapshot.menuItems,
       fallbackDrops: localSnapshot.foodDrops,
+      fallbackRestaurants: localSnapshot.restaurants,
     });
 
     res.json(result);
@@ -1584,6 +1586,7 @@ function validateBackendEnv(): void {
 
 async function startServer() {
   validateBackendEnv();
+  refreshLocalDemoPasswords();
   await connectMongoIfConfigured();
 
   app.get('/', (_req: Request, res: Response) => {

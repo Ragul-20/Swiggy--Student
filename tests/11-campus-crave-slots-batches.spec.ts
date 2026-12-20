@@ -1,6 +1,20 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type APIRequestContext } from '@playwright/test';
 
 const BASE = 'http://localhost:3000';
+
+async function loginSeededUser(request: APIRequestContext, email: string, userId: string): Promise<string> {
+  const loginRes = await request.post(`${BASE}/api/auth/login`, {
+    data: { email, password: process.env.DEMO_ACCOUNT_PASSWORD || 'demo123' },
+  });
+  if (loginRes.status() === 200) {
+    return (await loginRes.json()).token;
+  }
+  const demoRes = await request.post(`${BASE}/api/auth/demo-login`, {
+    data: { userId },
+  });
+  expect(demoRes.status()).toBe(200);
+  return (await demoRes.json()).token;
+}
 
 test.describe('11 - Campus Crave Smart Delivery Slots, Batch Aggregation & Shared Fee Calculation', () => {
   test.beforeEach(async ({ request }) => {
@@ -29,36 +43,42 @@ test.describe('11 - Campus Crave Smart Delivery Slots, Batch Aggregation & Share
     });
 
     // Authenticate Student A & Student B (IIT Madras), plus Campus Admin
-    const aaravLogin = await request.post(`${BASE}/api/auth/login`, {
-      data: { email: 'aarav.sharma@smail.iitm.ac.in', password: 'demo123' },
-    });
-    expect(aaravLogin.status()).toBe(200);
-    const { token: aaravToken } = await aaravLogin.json();
+    const aaravToken = await loginSeededUser(request, 'aarav.sharma@smail.iitm.ac.in', 'stu-a');
+    const diyaToken = await loginSeededUser(request, 'diya.nair@smail.iitm.ac.in', 'stu-b');
+    const adminToken = await loginSeededUser(request, 'ops@swiggystudent.demo', 'platform-admin-1');
 
-    const diyaLogin = await request.post(`${BASE}/api/auth/login`, {
-      data: { email: 'diya.nair@smail.iitm.ac.in', password: 'demo123' },
-    });
-    expect(diyaLogin.status()).toBe(200);
-    const { token: diyaToken } = await diyaLogin.json();
-
-    const adminLogin = await request.post(`${BASE}/api/auth/login`, {
-      data: { email: 'ops@swiggystudent.demo', password: 'demo123' },
-    });
-    expect(adminLogin.status()).toBe(200);
-    const { token: adminToken } = await adminLogin.json();
-
-    // Register a student at Anna University (different campus)
+    // Register a student at Anna University (or create via admin when Atlas is offline)
+    const annaEmail = `meera.anna.${Date.now()}@annauniv.edu`;
     const annaReg = await request.post(`${BASE}/api/auth/register`, {
       data: {
         name: 'Meera Anna Univ',
-        email: `meera.anna.${Date.now()}@annauniv.edu`,
+        email: annaEmail,
         password: 'Password123',
         role: 'STUDENT',
         campusId: 'anna-univ',
       },
     });
-    expect(annaReg.status()).toBe(201);
-    const { token: annaToken } = await annaReg.json();
+    let annaToken: string;
+    if (annaReg.status() === 201) {
+      annaToken = (await annaReg.json()).token;
+    } else {
+      const adminCreate = await request.post(`${BASE}/api/admin/users`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        data: {
+          name: 'Meera Anna Univ',
+          email: annaEmail,
+          password: 'Password123',
+          role: 'STUDENT',
+          campusId: 'anna-univ',
+        },
+      });
+      expect(adminCreate.status()).toBe(201);
+      const annaLogin = await request.post(`${BASE}/api/auth/login`, {
+        data: { email: annaEmail, password: 'Password123' },
+      });
+      expect(annaLogin.status()).toBe(200);
+      annaToken = (await annaLogin.json()).token;
+    }
 
     // Scenario 1: One student places an order & backend ignores spoofed frontend fee fields
     const singleOrderRes = await request.post(`${BASE}/api/orders`, {
@@ -78,6 +98,7 @@ test.describe('11 - Campus Crave Smart Delivery Slots, Batch Aggregation & Share
     expect(singleOrderRes.status()).toBe(201);
     const singleJson = await singleOrderRes.json();
     const firstOrder = singleJson.orders[0];
+    // Scenario 1: Single student places an order -> full ₹40 base delivery fee (ignores spoofed client values)
     expect(firstOrder).toMatchObject({
       campusId: 'iit-madras',
       campusName: 'IIT Madras',
@@ -86,16 +107,17 @@ test.describe('11 - Campus Crave Smart Delivery Slots, Batch Aggregation & Share
       estimatedDeliveryWindow: '12 PM – 1 PM',
       subtotal: 120,
       regularDeliveryFee: 40,
-      deliveryFee: 10,
-      deliverySavings: 30,
-      totalAmount: 130,
+      deliveryFee: 40,
+      deliverySavings: 0,
+      deliverySplitCount: 1,
+      totalAmount: 160,
       batchNumber: 1,
       batchOrderCount: 1,
       batchMaxCapacity: 10,
       campusCraveCoordinated: true,
     });
 
-    // Scenario 2: Multiple students select same campus & slot -> share Batch #1
+    // Scenario 2: 2nd student selects same campus & slot -> share Batch #1 & split ₹40 equally (₹20 each)
     const secondOrderRes = await request.post(`${BASE}/api/orders`, {
       headers: { Authorization: `Bearer ${diyaToken}` },
       data: {
@@ -110,6 +132,26 @@ test.describe('11 - Campus Crave Smart Delivery Slots, Batch Aggregation & Share
     const secondOrder = (await secondOrderRes.json()).orders[0];
     expect(secondOrder.batchId).toBe(firstOrder.batchId);
     expect(secondOrder.batchOrderCount).toBe(2);
+    expect(secondOrder).toMatchObject({
+      regularDeliveryFee: 40,
+      deliveryFee: 20,
+      deliverySavings: 20,
+      deliverySplitCount: 2,
+      totalAmount: 80,
+    });
+
+    // First student's existing order in the same slot/batch automatically updated to split equally too (₹20)
+    const firstOrderRebalancedRes = await request.get(`${BASE}/api/orders/${firstOrder.id}`, {
+      headers: { Authorization: `Bearer ${aaravToken}` },
+    });
+    expect(firstOrderRebalancedRes.status()).toBe(200);
+    const firstOrderRebalanced = (await firstOrderRebalancedRes.json()).order;
+    expect(firstOrderRebalanced).toMatchObject({
+      deliveryFee: 20,
+      deliverySavings: 20,
+      deliverySplitCount: 2,
+      totalAmount: 140,
+    });
 
     // Scenario 3: Fill remaining 8 spots in Batch #1 (total 10/10)
     for (let i = 3; i <= 10; i++) {
@@ -284,23 +326,12 @@ test.describe('11 - Campus Crave Smart Delivery Slots, Batch Aggregation & Share
   test('Scenario 8: 50 simultaneous orders from same campus and slot create 5 batches of 10 orders each with zero overflow', async ({
     request,
   }) => {
-    const tokens: string[] = [];
-    for (const email of [
-      'aarav.sharma@smail.iitm.ac.in',
-      'diya.nair@smail.iitm.ac.in',
-      'karthik.s@smail.iitm.ac.in',
-    ]) {
-      const login = await request.post(`${BASE}/api/auth/login`, {
-        data: { email, password: 'demo123' },
-      });
-      expect(login.status()).toBe(200);
-      tokens.push((await login.json()).token);
-    }
-
-    const adminLogin = await request.post(`${BASE}/api/auth/login`, {
-      data: { email: 'ops@swiggystudent.demo', password: 'demo123' },
-    });
-    const { token: adminToken } = await adminLogin.json();
+    const tokens: string[] = [
+      await loginSeededUser(request, 'aarav.sharma@smail.iitm.ac.in', 'stu-a'),
+      await loginSeededUser(request, 'diya.nair@smail.iitm.ac.in', 'stu-b'),
+      await loginSeededUser(request, 'karthik.s@smail.iitm.ac.in', 'stu-c'),
+    ];
+    const adminToken = await loginSeededUser(request, 'ops@swiggystudent.demo', 'platform-admin-1');
 
     // Fire 50 simultaneous order requests into slot-iit-madras-11-12
     const slotId = 'slot-iit-madras-11-12';
@@ -354,7 +385,7 @@ test.describe('11 - Campus Crave Smart Delivery Slots, Batch Aggregation & Share
     expect(targetSlot.confirmedOrdersCount).toBe(50);
   });
 
-  test('UI E2E: Select Smart Delivery Slot in Cart Checkout and verify Enhanced Order Confirmation receipt', async ({
+  test('UI E2E: Delivery fee on every food & equal slot split when second student joins same slot', async ({
     page,
   }) => {
     await page.goto('/login');
@@ -368,34 +399,47 @@ test.describe('11 - Campus Crave Smart Delivery Slots, Batch Aggregation & Share
     await expect(page.locator('body')).toContainText('1 PM – 2 PM');
     await expect(page.locator('body')).toContainText('2 PM – 3 PM');
 
-    // Add item from Food Discovery & open Cart
+    // Add item from Food Discovery (shows delivery charge note) & open Cart
     await page.goto('/discover');
+    await expect(page.locator('body')).toContainText('₹40 delivery · splits equally per slot');
     await page.getByRole('button', { name: /Add/i }).first().click();
     await page.goto('/cart');
 
-    // Choose Campus Crave Smart Batch Delivery & pick 1 PM - 2 PM slot
-    await page.getByRole('button', { name: /Campus Crave Smart Batch/ }).click();
+    // Pick 1 PM - 2 PM slot (first student in slot -> ₹40 delivery)
     await page.getByRole('button', { name: /1 PM – 2 PM/ }).click();
-
-    await expect(page.locator('body')).toContainText('Regular Delivery Fee');
-    await expect(page.locator('body')).toContainText('₹40');
-    await expect(page.locator('body')).toContainText('Campus Crave Delivery Fee');
-    await expect(page.locator('body')).toContainText('₹10');
-    await expect(page.locator('body')).toContainText('Potential Student Savings');
-    await expect(page.locator('body')).toContainText('₹30');
+    await expect(page.locator('body')).toContainText('Base Delivery Charge');
+    await expect(page.locator('body')).toContainText('Delivery Charge (1 student in slot)');
 
     await page.getByRole('button', { name: /Place Demo Order · ₹/ }).click();
     await expect(page).toHaveURL(/\/orders\/ord-/);
 
-    // Enhanced Order Confirmation displays all required Campus Crave batch & fee breakdown details
+    // Order Confirmation shows slot, batch, and ₹40 solo delivery charge
     await expect(page.locator('body')).toContainText('Selected Delivery Slot');
     await expect(page.locator('body')).toContainText('1 PM – 2 PM');
     await expect(page.locator('body')).toContainText('Batch ID');
     await expect(page.locator('body')).toContainText('1 / 10 orders');
     await expect(page.locator('body')).toContainText('Estimated Delivery Window');
-    await expect(page.locator('body')).toContainText('Regular Delivery Fee');
-    await expect(page.locator('body')).toContainText('Campus Crave Delivery Fee');
-    await expect(page.locator('body')).toContainText('Potential Student Savings');
+    await expect(page.locator('body')).toContainText('Base Delivery Charge');
     await expect(page.locator('body')).toContainText('Final Payable (Demo)');
+
+    // Second student (Diya) logs in, adds food, and chooses the same 1 PM - 2 PM slot -> splits ₹40 equally to ₹20!
+    await page.goto('/login');
+    await page.getByRole('button', { name: 'Diya Nair STUDENT' }).click();
+    await expect(page).toHaveURL(/\/home/);
+
+    await page.goto('/discover');
+    await page.getByRole('button', { name: /Add/i }).first().click();
+    await page.goto('/cart');
+    await page.getByRole('button', { name: /1 PM – 2 PM/ }).click();
+
+    await expect(page.locator('body')).toContainText('Split Delivery Charge (÷ 2 students)');
+    await expect(page.locator('body')).toContainText('Slot Split Savings');
+    await expect(page.locator('body')).toContainText('₹20');
+
+    await page.getByRole('button', { name: /Place Demo Order · ₹/ }).click();
+    await expect(page).toHaveURL(/\/orders\/ord-/);
+    await expect(page.locator('body')).toContainText('2 / 10 orders');
+    await expect(page.locator('body')).toContainText('Split Delivery Charge (÷ 2 students)');
+    await expect(page.locator('body')).toContainText('Slot Split Savings');
   });
 });

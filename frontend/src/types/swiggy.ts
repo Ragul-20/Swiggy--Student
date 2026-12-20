@@ -188,6 +188,9 @@ export interface DeliveryBatch {
   maxCapacity: number;
   status: 'OPEN' | 'FULL' | 'DISPATCHED';
   orderIds: string[];
+  participantCount?: number;
+  currentSplitFee?: number;
+  includesCurrentUser?: boolean;
   createdAt: string;
   updatedAt?: string;
 }
@@ -214,6 +217,7 @@ export interface Order {
   regularDeliveryFee?: number;
   deliveryFee?: number;
   deliverySavings?: number;
+  deliverySplitCount?: number;
   totalAmount: number;
   couponCode?: string;
   fulfilmentType: 'DELIVERY' | 'PICKUP';

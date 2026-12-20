@@ -344,6 +344,10 @@ export interface FoodDropDoc {
     userName: string;
     quantity: number;
     totalAmount: number;
+    deliverySlotId?: string;
+    deliverySlotLabel?: string;
+    batchId?: string;
+    orderId?: string;
     paymentStatus: 'SIMULATED_HELD' | 'SIMULATED_CAPTURED' | 'SIMULATED_REFUNDED';
     confirmedAt: string;
   }[];
@@ -425,6 +429,7 @@ export interface OrderDoc {
   regularDeliveryFee?: number;
   deliveryFee?: number;
   deliverySavings?: number;
+  deliverySplitCount?: number;
   totalAmount: number;
   couponCode?: string;
   fulfilmentType: 'DELIVERY' | 'PICKUP';
@@ -462,6 +467,7 @@ const OrderSchema = new Schema<OrderDoc>(
     regularDeliveryFee: { type: Number, default: 0, min: 0 },
     deliveryFee: { type: Number, default: 0, min: 0 },
     deliverySavings: { type: Number, default: 0, min: 0 },
+    deliverySplitCount: { type: Number, default: 1, min: 1 },
     totalAmount: { type: Number, required: true, min: 0 },
     couponCode: { type: String },
     fulfilmentType: { type: String, enum: ['DELIVERY', 'PICKUP'], default: 'DELIVERY' },

@@ -20,6 +20,17 @@ export const registerSchema = z.object({
   campusId: z.string().trim().min(2).max(64).optional(),
   role: optionalSafeText(40),
   collegeIdNumber: optionalSafeText(40),
+  restaurantDetails: z
+    .object({
+      restaurantName: optionalSafeText(120),
+      cuisines: optionalSafeText(160),
+      isPureVeg: z.boolean().optional(),
+      priceForTwo: z.number().finite().min(40).max(5000).optional(),
+      tagline: optionalSafeText(200),
+      operatingHours: optionalSafeText(80),
+      servedCampusIds: z.array(z.string().trim().min(1).max(64)).max(30).optional(),
+    })
+    .optional(),
 });
 
 export const loginSchema = z.object({

@@ -11,11 +11,11 @@ import {
   ShieldAlert,
   Smartphone,
   Sparkles,
-  Store,
   Users,
   Wallet,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext.tsx';
+import { previewSlotSplitPricing } from '../lib/deliveryFee.ts';
 import type { FoodDrop } from '../types/swiggy.ts';
 
 function formatCountdown(expiresAtIso: string, nowMs: number) {
@@ -169,9 +169,26 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
 
   const renderEscrowModal = () => {
     if (!confirmingDrop) return null;
-    const isCoordinatedDelivery = confirmingDrop.fulfilmentType === 'HOSTEL_DROP';
+    const baseDeliveryFee = pricing.regularDeliveryFee || 40;
     const itemSubtotal = confirmingDrop.offerPrice * confirmQty;
-    const deliveryFee = isCoordinatedDelivery ? pricing.campusCraveDeliveryFee : 0;
+    const dropBatches = (ecosystem.deliveryBatches || []).filter(
+      (b) => b.campusId === confirmingDrop.campusId
+    );
+    const slotSplit = selectedSlotId
+      ? previewSlotSplitPricing({
+          slotId: selectedSlotId,
+          campusBatches: dropBatches,
+          baseFee: baseDeliveryFee,
+        })
+      : {
+          openBatch: null,
+          existingStudents: 0,
+          projectedStudents: 1,
+          alreadyInOpenBatch: false,
+          deliveryFee: baseDeliveryFee,
+          savings: 0,
+        };
+    const deliveryFee = slotSplit.deliveryFee;
     const total = itemSubtotal + deliveryFee;
     const willActivate = confirmingDrop.confirmedCount + confirmQty >= confirmingDrop.minOrders;
     const maxRemaining = confirmingDrop.maxQuantity
@@ -248,29 +265,37 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
             </div>
           </div>
 
-          {isCoordinatedDelivery && (
             <div className="bg-[#FFF8F4] rounded-2xl p-3.5 text-xs space-y-1.5 border border-black/5 tabular-nums">
               <div className="flex justify-between text-[#686868]">
                 <span>Item Subtotal</span>
                 <span>₹{itemSubtotal}</span>
               </div>
               <div className="flex justify-between text-[#686868]">
-                <span>Regular Delivery Fee</span>
-                <span className="line-through">₹{pricing.regularDeliveryFee}</span>
+                <span>Base Delivery Charge</span>
+                <span className={deliveryFee < baseDeliveryFee ? 'line-through' : ''}>
+                  ₹{baseDeliveryFee}
+                </span>
               </div>
               <div className="flex justify-between text-[#242424] font-semibold">
-                <span>Campus Crave Delivery Fee</span>
-                <span>₹{pricing.campusCraveDeliveryFee}</span>
+                <span>
+                  {slotSplit.alreadyInOpenBatch
+                    ? 'Slot Delivery Fee (Already in batch)'
+                    : slotSplit.projectedStudents > 1
+                      ? `Split Delivery Charge (÷ ${slotSplit.projectedStudents} students)`
+                      : 'Delivery Charge (1 student in slot)'}
+                </span>
+                <span>₹{deliveryFee}</span>
               </div>
-              <div className="flex justify-between text-[#16A36A] font-bold">
-                <span>Potential Student Savings</span>
-                <span>₹{pricing.potentialSavings}</span>
-              </div>
+              {slotSplit.savings > 0 && (
+                <div className="flex justify-between text-[#16A36A] font-bold">
+                  <span>Slot Split Savings</span>
+                  <span>₹{slotSplit.savings}</span>
+                </div>
+              )}
               <p className="text-[10px] text-[#686868] pt-1 border-t border-black/5">
-                {pricingLabel}
+                {pricingLabel} · ₹{baseDeliveryFee} splits equally when other students join this slot.
               </p>
             </div>
-          )}
 
           <div className="space-y-2">
             <p className="text-xs font-bold text-[#686868]">Simulated Escrow Method</p>
@@ -613,39 +638,22 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
     <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-8 space-y-8">
       {renderEscrowModal()}
 
-      {/* Hero Banner */}
-      <div className="bg-[#FC4C02] text-white rounded-[28px] p-6 sm:p-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-        <div className="max-w-2xl">
-          <p className="text-xs font-bold uppercase tracking-wider text-white/85">
-            Flagship Innovation · {selectedCampus.collegeName}
-          </p>
-          <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight mt-1">
-            Your campus wants it. Let&apos;s make it happen.
+      {/* Clean Page Header (Student View) */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-[#242424]">
+            Campus Crave · {selectedCampus.collegeName}
           </h1>
-          <p className="text-sm sm:text-base text-white/90 mt-2">
-            Join the craving. Bring the price down. Casual interest pools demand so partner restaurants launch group drops with verified minimum order thresholds.
+          <p className="text-sm text-[#686868] mt-1">
+            Pool campus demand for shared food drops and equal slot delivery splitting.
           </p>
         </div>
-
-        <div className="flex flex-wrap gap-3 shrink-0">
-          <button
-            onClick={() => setShowPostForm((v) => !v)}
-            className="inline-flex items-center gap-2 px-5 py-3 rounded-xl bg-white text-[#FC4C02] font-bold text-sm hover:bg-[#FFF0E8] transition-colors cursor-pointer"
-          >
-            <Plus size={17} /> Post a Craving
-          </button>
-          <button
-            onClick={() => {
-              if (isDemoModeEnabled) {
-                switchDemoUser('rest-partner-1');
-              }
-              navigate('/restaurant/campus-demand');
-            }}
-            className="inline-flex items-center gap-2 px-4 py-3 rounded-xl bg-[#242424] text-white font-bold text-sm hover:bg-black transition-colors cursor-pointer"
-          >
-            <Store size={16} /> Partner Demand View
-          </button>
-        </div>
+        <button
+          onClick={() => setShowPostForm((v) => !v)}
+          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#FC4C02] hover:bg-[#E9440A] text-white font-bold text-sm transition-colors cursor-pointer shrink-0"
+        >
+          <Plus size={17} /> Post a Craving
+        </button>
       </div>
 
       {/* Quick Hackathon Demo Account Switcher Bar */}
@@ -691,7 +699,7 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
               Lunch Window Batch Coordination — {selectedCampus.collegeName}
             </h2>
             <p className="text-xs text-[#686868] mt-0.5">
-              Independent orders in the same campus &amp; slot automatically combine into batches of up to 10. Delivery drops from ₹{pricing.regularDeliveryFee} to <strong className="text-[#16A36A]">₹{pricing.campusCraveDeliveryFee} (Save ₹{pricing.potentialSavings})</strong> · {pricingLabel}.
+              Base delivery charge <strong className="text-[#242424]">₹{pricing.regularDeliveryFee}</strong> splits equally among students in the same campus &amp; slot (max 10/batch) · e.g. 2 students = ₹20 each, 4 students = ₹10 each · {pricingLabel}.
             </p>
           </div>
           <button
@@ -709,8 +717,12 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
             const slotBatches = campusBatches
               .filter((b) => b.deliverySlotId === slot.id)
               .sort((a, b) => b.batchNumber - a.batchNumber);
-            const activeBatch =
-              slotBatches.find((b) => b.status === 'OPEN' && b.orderCount < 10) || slotBatches[0];
+            const slotPreview = previewSlotSplitPricing({
+              slotId: slot.id,
+              campusBatches,
+              baseFee: pricing.regularDeliveryFee || 40,
+            });
+            const activeBatch = slotPreview.openBatch || slotBatches[0];
             const remainingCap = activeBatch
               ? Math.max(0, activeBatch.maxCapacity - activeBatch.orderCount)
               : 10;
@@ -737,12 +749,15 @@ export const CampusCravePage: React.FC<{ dropId?: string; cravingId?: string }> 
                   </span>
                 </div>
                 <p className="text-xs font-bold text-[#FC4C02] mt-2 tabular-nums">
-                  {slot.confirmedOrdersCount} confirmed orders
+                  {slot.confirmedOrdersCount} confirmed orders ·{' '}
+                  {slotPreview.alreadyInOpenBatch
+                    ? 'Joined'
+                    : `Join at ₹${slotPreview.deliveryFee}`}
                 </p>
                 <p className="text-[11px] text-[#686868] mt-1 tabular-nums">
                   {activeBatch
                     ? `Batch #${activeBatch.batchNumber} (${activeBatch.orderCount}/${activeBatch.maxCapacity}) · ${remainingCap} spots left`
-                    : 'Batch #1 ready (0/10 · 10 spots left)'}
+                    : `Batch #1 ready (0/10 · ₹${pricing.regularDeliveryFee} solo / ₹20 for 2)`}
                 </p>
                 {slotBatches.length > 1 && (
                   <p className="text-[10px] font-semibold text-[#16A36A] mt-0.5">

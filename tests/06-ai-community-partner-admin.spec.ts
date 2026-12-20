@@ -15,6 +15,25 @@ test.describe('AI Assistant, Community, Partner, Campus Admin, Platform Admin & 
   }) => {
     await page.goto('/ai-assistant');
 
+    // Basic greeting gets a friendly Swiggy Student AI response
+    await page.getByPlaceholder(/Plan 7 days of veg meals/i).fill('hi');
+    await page.locator('form button[type="submit"]').click();
+    await expect(page.locator('body')).toContainText('Hi! I am Swiggy Student AI. How can I help you today?');
+
+    // Specific dish price & available restaurants queries answer accurately
+    await page.getByPlaceholder(/Plan 7 days of veg meals/i).fill('what is the price of masala dosa?');
+    await page.locator('form button[type="submit"]').click();
+    await expect(page.locator('body')).toContainText('Masala Dosa costs ₹60 at Udupi Hostel Tiffin Express');
+
+    await page.getByPlaceholder(/Plan 7 days of veg meals/i).fill('what are the retaurents avaliable?');
+    await page.locator('form button[type="submit"]').click();
+    await expect(page.locator('body')).toContainText('Nizam Campus Biryani House');
+
+    // Off-topic question triggers strict Swiggy Student domain message
+    await page.getByPlaceholder(/Plan 7 days of veg meals/i).fill('Who won the FIFA world cup');
+    await page.locator('form button[type="submit"]').click();
+    await expect(page.locator('body')).toContainText('Ask questions related to swiggy student');
+
     await page.getByRole('button', { name: 'Plan my meals for the next seven days.' }).click();
     await expect(page.locator('body')).toContainText('Budget Meal Plan Breakdown');
     await expect(page.getByRole('button', { name: 'Add Mon to Cart' })).toBeVisible();

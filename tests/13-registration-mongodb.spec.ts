@@ -99,4 +99,40 @@ test.describe('13 - Create Account Registration, Validation & MongoDB Persistenc
       expect(apiRes.status()).toBe(503);
     }
   });
+
+  test('Selecting Restaurant Partner in Account Type opens the Restaurant Details dropdown panel', async ({
+    page,
+  }) => {
+    await page.goto('/signup');
+    // Initially Student is selected, so Restaurant Details dropdown is not visible
+    await expect(page.getByRole('button', { name: /Restaurant Details/ })).not.toBeVisible();
+
+    // Select Restaurant Partner in Account Type dropdown -> hides single Campus dropdown & opens Restaurant Details
+    await page.getByRole('dialog').locator('select').first().selectOption('RESTAURANT_PARTNER');
+    await expect(page.getByText('Campus', { exact: true })).toHaveCount(0);
+
+    const detailsToggle = page.getByRole('button', { name: /Restaurant Details/ });
+    await expect(detailsToggle).toBeVisible();
+    await expect(detailsToggle).toHaveAttribute('aria-expanded', 'true');
+
+    await expect(page.getByPlaceholder('e.g. Chettinad Hostel Express')).toBeVisible();
+    await expect(page.getByPlaceholder('e.g. Biryani, South Indian, Snacks')).toBeVisible();
+    await expect(page.getByPlaceholder('Near Gajendra Gate')).toBeVisible();
+
+    // Multi-campus delivery checkbox dropdown inside Restaurant Details
+    const annaCheckbox = page.getByRole('checkbox', { name: /Anna University/i });
+    await expect(annaCheckbox).toBeVisible();
+    await annaCheckbox.check();
+    await expect(annaCheckbox).toBeChecked();
+    await expect(page.getByRole('button', { name: /2 campuses selected/i })).toBeVisible();
+
+    // Collapsing and expanding works cleanly
+    await detailsToggle.click();
+    await expect(detailsToggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByPlaceholder('e.g. Chettinad Hostel Express')).not.toBeVisible();
+
+    await detailsToggle.click();
+    await expect(detailsToggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.getByPlaceholder('e.g. Chettinad Hostel Express')).toBeVisible();
+  });
 });

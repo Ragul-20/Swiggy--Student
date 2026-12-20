@@ -116,6 +116,55 @@ test.describe('Backend APIs & Health Checks', () => {
     const planBody = await planRes.json();
     expect(Array.isArray(planBody.mealPlan)).toBe(true);
     expect(planBody.mealPlan.length).toBe(7);
+
+    // Basic greeting responds naturally as Swiggy Student AI
+    const greetRes = await request.post('/api/ai/chat', {
+      data: {
+        message: 'hi',
+        campusId: 'iit-madras',
+      },
+    });
+    expect(greetRes.status()).toBe(200);
+    const greetBody = await greetRes.json();
+    expect(greetBody.reply).toContain('Hi! I am Swiggy Student AI. How can I help you today?');
+    expect(greetBody.itemIds).toEqual([]);
+
+    // Exact dish price lookup returns only that dish and its price
+    const dosaRes = await request.post('/api/ai/chat', {
+      data: {
+        message: 'what is the price of masala dosa?',
+        campusId: 'iit-madras',
+      },
+    });
+    expect(dosaRes.status()).toBe(200);
+    const dosaBody = await dosaRes.json();
+    expect(dosaBody.reply).toContain('Masala Dosa');
+    expect(dosaBody.reply).toContain('₹60');
+    expect(dosaBody.itemIds).toEqual(['item-7']);
+
+    // Restaurant availability query (with common spelling typos) lists available campus restaurants
+    const restRes = await request.post('/api/ai/chat', {
+      data: {
+        message: 'what are the retaurents avaliable?',
+        campusId: 'iit-madras',
+      },
+    });
+    expect(restRes.status()).toBe(200);
+    const restBody = await restRes.json();
+    expect(restBody.reply).toContain('Nizam Campus Biryani House');
+    expect(restBody.reply).toContain('Udupi Hostel Tiffin Express');
+
+    // Off-topic question must respond with Swiggy Student domain prompt and empty itemIds
+    const offTopicRes = await request.post('/api/ai/chat', {
+      data: {
+        message: 'What is the capital of France and explain quantum physics',
+        campusId: 'iit-madras',
+      },
+    });
+    expect(offTopicRes.status()).toBe(200);
+    const offTopicBody = await offTopicRes.json();
+    expect(offTopicBody.reply).toBe('Ask questions related to swiggy student');
+    expect(offTopicBody.itemIds).toEqual([]);
   });
 
   test('Swiggy MCP endpoints disclose honest status without faking data', async ({ request }) => {

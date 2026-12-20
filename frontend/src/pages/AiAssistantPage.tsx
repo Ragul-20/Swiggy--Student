@@ -113,12 +113,91 @@ export const AiAssistantPage: React.FC = () => {
     }
   }, [messages]);
 
-  const buildLocalFallback = (trimmed: string): ChatMessage => {
+  const isSwiggyStudentRelated = (trimmed: string) => {
     const lower = trimmed.toLowerCase();
+    const domainRegex =
+      /\b(swiggy|food|foods|meal|meals|eat|eating|hungry|crave|craving|cravings|drop|drops|menu|dish|dishes|restaurant|restaurants|retaurent|retaurents|restuarent|restuarents|restaurent|restaurents|restraunt|restraunts|resturant|resturants|kitchen|kitchens|canteen|mess|tiffin|breakfast|lunch|dinner|snack|snacks|biryani|biriyani|dosa|idli|momo|momos|parotta|thali|noodles|rice|burger|sandwich|pizza|coffee|tea|chai|juice|paneer|chicken|egg|veg|vegetarian|non-veg|healthy|protein|calories|combo|budget|affordable|cheap|cheapest|order|orders|delivery|pickup|slot|batch|coupon|discount|offer|student pass|reward|points|cart|meal plan|7 days|seven days|week|weekly|late-night|late night|midnight|campus crave|food drop|food buddy)\b/;
+    if (domainRegex.test(lower) || /₹|\brs\.?\s*\d+|\bunder\s+\d+\b/.test(lower)) {
+      return true;
+    }
+    return ecosystem.menuItems.some((m) =>
+      m.name
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .some((tok) => tok.length >= 3 && lower.includes(tok))
+    );
+  };
+
+  const isGreeting = (trimmed: string) => {
+    const cleaned = trimmed
+      .toLowerCase()
+      .replace(/[!?.~,]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return /^(hi+|hello+|hey+|helo+|hola|namaste|good\s+(morning|afternoon|evening)|how\s+are\s+you|whats\s*up|what\s+is\s+up|sup|thanks|thank\s+you|ok|okay|bye)$/.test(
+      cleaned
+    );
+  };
+
+  const buildLocalFallback = (trimmed: string): ChatMessage => {
+    if (isGreeting(trimmed)) {
+      return {
+        id: `local-${Date.now()}`,
+        sender: 'assistant',
+        text: 'Hi! I am Swiggy Student AI. How can I help you today? Ask me about campus menus, meals under ₹120, Campus Crave deals, or weekly meal plans.',
+        items: [],
+        modeLabel: 'Swiggy Student AI',
+      };
+    }
+    if (!isSwiggyStudentRelated(trimmed)) {
+      return {
+        id: `local-${Date.now()}`,
+        sender: 'assistant',
+        text: 'Ask questions related to swiggy student',
+        items: [],
+        modeLabel: 'Swiggy Student Guard',
+      };
+    }
+    const lower = trimmed.toLowerCase();
+    const available = ecosystem.menuItems.filter((m) => m.isAvailable);
+    const campusRests = ecosystem.restaurants.filter(
+      (r) => r.approved && (r.campusId === selectedCampusId || r.servedCampusIds.includes(selectedCampusId))
+    );
+    if (
+      /\b(restaurants?|retaurents?|restuarents?|restaurents?|restraunts?|resturants?|kitchens?|canteens?)\b/i.test(lower) &&
+      !/\b(price|cost|how much|biryani|dosa|idli|momo|parotta|thali)\b/i.test(lower) &&
+      campusRests.length > 0
+    ) {
+      return {
+        id: `local-${Date.now()}`,
+        sender: 'assistant',
+        text: `${campusRests.length} verified campus restaurants are available right now: ${campusRests
+          .map((r) => `${r.name} (${r.rating}★ · ₹${r.priceForTwo} for two)`)
+          .join(' · ')}.`,
+        items: campusRests
+          .map((r) => available.find((m) => m.restaurantId === r.id))
+          .filter((m): m is MenuItem => Boolean(m))
+          .slice(0, 5),
+        modeLabel: 'Local Menu Engine',
+      };
+    }
+    const stopWords = new Set(['what', 'is', 'the', 'price', 'of', 'cost', 'how', 'much', 'available', 'avaliable', 'for', 'me', 'a', 'an', 'in', 'near']);
+    const qTokens = lower.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter((t) => t.length >= 2 && !stopWords.has(t));
+    const phrase = qTokens.join(' ');
+    const exactMatch = phrase ? available.find((m) => m.name.toLowerCase() === phrase) : undefined;
+    if (exactMatch) {
+      return {
+        id: `local-${Date.now()}`,
+        sender: 'assistant',
+        text: `${exactMatch.name} costs ₹${exactMatch.price} at ${exactMatch.restaurantName}.`,
+        items: [exactMatch],
+        modeLabel: 'Local Menu Engine',
+      };
+    }
     const rupeeMatch = lower.match(/(?:₹|rs\.?|inr|under|budget|have|with)\s*(\d+)/);
     const budget = rupeeMatch ? Number(rupeeMatch[1]) : weeklyRemaining;
     const isVeg = vegFilter === 'VEG' || /\bveg\b|\bvegetarian\b/.test(lower);
-    let pool = ecosystem.menuItems.filter((m) => m.isAvailable && (!isVeg || m.isVeg));
+    let pool = available.filter((m) => !isVeg || m.isVeg);
     if (/\bbiryani\b/.test(lower)) {
       pool = pool.filter((m) => m.category === 'Biryani');
     } else if (rupeeMatch && budget < 350) {

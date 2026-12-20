@@ -194,6 +194,15 @@ export const apiClient = {
     campusId?: string;
     role?: string;
     collegeIdNumber?: string;
+    restaurantDetails?: {
+      restaurantName?: string;
+      cuisines?: string;
+      isPureVeg?: boolean;
+      priceForTwo?: number;
+      tagline?: string;
+      operatingHours?: string;
+      servedCampusIds?: string[];
+    };
   }) =>
     apiRequest<{ token: string; user: DemoUser }>('/api/auth/register', {
       method: 'POST',
