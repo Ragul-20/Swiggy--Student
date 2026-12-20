@@ -36,6 +36,36 @@ export function isRedisConfigured(): boolean {
   return Boolean(resolveRedisRestConfig() || process.env.REDIS_URL?.trim());
 }
 
+let cachedRedisHealth: { checkedAt: number; connected: boolean } | null = null;
+
+export async function checkRedisConnectionHealth(force = false): Promise<{
+  configured: boolean;
+  connected: boolean;
+}> {
+  const configured = isRedisConfigured();
+  const cfg = resolveRedisRestConfig();
+  if (!configured || !cfg) {
+    return { configured, connected: false };
+  }
+  if (!force && cachedRedisHealth && Date.now() - cachedRedisHealth.checkedAt < 10_000) {
+    return { configured: true, connected: cachedRedisHealth.connected };
+  }
+  try {
+    const res = await fetch(`${cfg.baseUrl}/ping`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cfg.token}` },
+      signal: AbortSignal.timeout(1200),
+    });
+    const data = res.ok ? ((await res.json()) as { result?: string }) : null;
+    const connected = Boolean(res.ok && String(data?.result || '').toUpperCase() === 'PONG');
+    cachedRedisHealth = { checkedAt: Date.now(), connected };
+    return { configured: true, connected };
+  } catch {
+    cachedRedisHealth = { checkedAt: Date.now(), connected: false };
+    return { configured: true, connected: false };
+  }
+}
+
 /**
  * Distributed Upstash/Redis REST increment with expiry when configured,
  * falling back cleanly to the in-process sliding window store on error or local mode.

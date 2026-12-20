@@ -7,17 +7,21 @@ import path from 'path';
 import type { z } from 'zod';
 import type { EcosystemState, MenuItem, Restaurant } from './src/types/swiggy.ts';
 import {
+  clearAuthCookie,
   clearLocalRefreshTokens,
+  getSessionIdFromRequest,
   hasConfiguredJwtSecrets,
   isDemoLoginConfigured,
   isDemoServerAllowed,
   isPlatformAdminDemoConfigured,
   issueSessionTokens,
+  listActiveUserSessions,
   optionalAuth,
   parseCookies,
   requireAuth,
   requireRole,
   resolveUserById,
+  revokeAllUserSessions,
   revokeSessionFromRequest,
   rotateRefreshSession,
   sanitizePublicUser,
@@ -42,6 +46,7 @@ import {
   type SwiggyMcpVertical,
 } from './src/server/swiggyMcpService.ts';
 import {
+  checkRedisConnectionHealth,
   clearRateLimitBuckets,
   enforceRateLimit,
   extractClientKey,
@@ -51,7 +56,7 @@ import {
   isResendConfigured,
   sendTransactionalEmail,
 } from './src/server/emailService.ts';
-import { registerRealtimeClient } from './src/server/realtime.ts';
+import { getRealtimeStatus, registerRealtimeClient } from './src/server/realtime.ts';
 import {
   createCsrfOriginGuard,
   logSecurityEvent,
@@ -64,6 +69,7 @@ import {
   advanceDropStageAction,
   ApiError,
   cancelOwnOrderAction,
+  changeOwnPasswordAction,
   checkoutGroupOrderAction,
   confirmFoodDropAtomicAction,
   consumePasswordResetTokenAction,
@@ -111,6 +117,7 @@ import {
   replyToFoodReviewAction,
   reportCommunityPostAction,
   reportFoodReviewAction,
+  requestAccountDeletionAction,
   requestEmailVerificationAction,
   resetLocalStore,
   toggleCampaignAction,
@@ -137,6 +144,7 @@ import {
   campaignSchema,
   campusLocationSchema,
   campusSchema,
+  changePasswordSchema,
   communityCommentSchema,
   communityPollSchema,
   communityPostSchema,
@@ -145,6 +153,7 @@ import {
   createCravingSchema,
   createFoodDropSchema,
   createReviewSchema,
+  deleteAccountRequestSchema,
   dishImageUploadSchema,
   dropStageSchema,
   forgotPasswordSchema,
@@ -373,23 +382,32 @@ const wrapAsync =
 
 // ---------- HEALTH & REALTIME STREAM ----------
 
-app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({
-    ok: true,
-    geminiConfigured: isGeminiConfigured(),
-    geminiModel: getGeminiModel(),
-    mongoConfigured: isMongoConfigured(),
-    mongoConnected: isMongoConnected(),
-    redisConfigured: isRedisConfigured(),
-    resendConfigured: isResendConfigured(),
-    authMode: 'JWT',
-    authTokenStrategy: 'JWT_HTTPONLY_ROTATING',
-    demoModeEnabled: isDemoServerAllowed(),
-    demoLoginEnabled: isDemoLoginConfigured(),
-    platformAdminDemoEnabled: isPlatformAdminDemoConfigured(),
-    swiggyMcp: getSwiggyMcpStatus(),
-  });
-});
+app.get(
+  '/api/health',
+  wrapAsync(async (_req: Request, res: Response) => {
+    const [redisHealth, swiggyMcp] = await Promise.all([
+      checkRedisConnectionHealth(false),
+      getSwiggyMcpStatus(false),
+    ]);
+    res.json({
+      ok: true,
+      geminiConfigured: isGeminiConfigured(),
+      geminiModel: getGeminiModel(),
+      mongoConfigured: isMongoConfigured(),
+      mongoConnected: isMongoConnected(),
+      redisConfigured: redisHealth.configured,
+      redisConnected: redisHealth.connected,
+      resendConfigured: isResendConfigured(),
+      realtime: getRealtimeStatus(),
+      authMode: 'JWT',
+      authTokenStrategy: 'JWT_HTTPONLY_ROTATING',
+      demoModeEnabled: isDemoServerAllowed(),
+      demoLoginEnabled: isDemoLoginConfigured(),
+      platformAdminDemoEnabled: isPlatformAdminDemoConfigured(),
+      swiggyMcp,
+    });
+  })
+);
 
 app.get('/api/realtime/events', optionalAuth, (req: AuthenticatedRequest, res: Response) => {
   const campusId =
@@ -652,6 +670,71 @@ app.put(
     const input = parseBody(profileUpdateSchema, req.body);
     const updated = await updateOwnProfile(req.authUser!.id, input);
     res.json({ user: updated });
+  })
+);
+
+app.post(
+  '/api/auth/change-password',
+  requireAuth,
+  wrapAsync(async (req: AuthenticatedRequest, res) => {
+    const input = parseBody(changePasswordSchema, req.body);
+    await enforceIpAndAccountLimit(req, 'auth:change_password', req.authUser!.id, 15, 10);
+    const updatedUser = await changeOwnPasswordAction(
+      req.authUser!.id,
+      input.currentPassword,
+      input.newPassword
+    );
+    const { accessToken } = await issueSessionTokens(res, updatedUser, req);
+    await recordAuditLog({
+      actor: updatedUser,
+      action: 'PASSWORD_CHANGED',
+      targetType: 'USER',
+      targetId: updatedUser.id,
+      campusId: updatedUser.campusId,
+      summary: `${updatedUser.email} updated account password from settings.`,
+    });
+    res.json({ ok: true, token: accessToken, user: updatedUser });
+  })
+);
+
+app.get(
+  '/api/auth/sessions',
+  requireAuth,
+  wrapAsync(async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const currentSid = getSessionIdFromRequest(req);
+    const sessions = await listActiveUserSessions(req.authUser!.id, currentSid);
+    res.json({ sessions });
+  })
+);
+
+app.post(
+  '/api/auth/sessions/revoke-all',
+  requireAuth,
+  wrapAsync(async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    await revokeAllUserSessions(req.authUser!.id);
+    clearAuthCookie(res, req);
+    await recordAuditLog({
+      actor: req.authUser!,
+      action: 'ALL_SESSIONS_REVOKED',
+      targetType: 'USER',
+      targetId: req.authUser!.id,
+      campusId: req.authUser!.campusId,
+      summary: `${req.authUser!.email} logged out from all active devices.`,
+    });
+    res.json({ ok: true });
+  })
+);
+
+app.post(
+  '/api/auth/delete-account-request',
+  requireAuth,
+  wrapAsync(async (req: AuthenticatedRequest, res) => {
+    const input = parseBody(deleteAccountRequestSchema, req.body);
+    await enforceIpAndAccountLimit(req, 'auth:delete_request', req.authUser!.id, 8, 5);
+    const updatedUser = await requestAccountDeletionAction(req.authUser!, input.reason);
+    res.json({ ok: true, user: updatedUser });
   })
 );
 
@@ -1377,9 +1460,13 @@ app.post(
 
 // ---------- OFFICIAL SWIGGY MCP & GEMINI AI ROUTES ----------
 
-app.get('/api/mcp/status', (_req: Request, res: Response) => {
-  res.json(getSwiggyMcpStatus());
-});
+app.get(
+  '/api/mcp/status',
+  wrapAsync(async (req: Request, res: Response) => {
+    const verify = req.query.verify === 'true';
+    res.json(await getSwiggyMcpStatus(verify));
+  })
+);
 
 app.post(
   '/api/mcp/call',
@@ -1432,14 +1519,22 @@ app.get('/api/ecosystem', requireLocalDemoApiAccess, (_req: Request, res: Respon
   res.json(getLocalStoreSnapshot());
 });
 
-app.post('/api/ecosystem/reset', requireLocalDemoApiAccess, wrapAsync(async (_req: Request, res: Response) => {
-  await clearRateLimitBuckets();
-  clearLocalRefreshTokens();
-  if (isMongoConnected()) {
-    await resetMongoDevEcosystem();
-  }
-  res.json(resetLocalStore());
-}));
+app.post(
+  '/api/ecosystem/reset',
+  requireLocalDemoApiAccess,
+  optionalAuth,
+  wrapAsync(async (req: AuthenticatedRequest, res: Response) => {
+    if (req.authUser && req.authUser.role !== 'PLATFORM_ADMIN') {
+      throw new ApiError(403, 'Only Platform Admins can reset the demo ecosystem.');
+    }
+    await clearRateLimitBuckets();
+    clearLocalRefreshTokens();
+    if (isMongoConnected()) {
+      await resetMongoDevEcosystem();
+    }
+    res.json(resetLocalStore());
+  })
+);
 
 app.put('/api/ecosystem', requireLocalDemoApiAccess, (req: Request, res: Response) => {
   const body = req.body as Partial<EcosystemState> | undefined;

@@ -8,6 +8,13 @@ interface SseClient {
 
 const clients = new Map<string, SseClient>();
 
+export function getRealtimeStatus(): { transport: 'SSE'; activeClients: number } {
+  return {
+    transport: 'SSE',
+    activeClients: clients.size,
+  };
+}
+
 export function registerRealtimeClient(
   req: Request,
   res: Response,

@@ -35,6 +35,7 @@ interface LocalRefreshRecord {
   revokedAt?: Date;
   replacedByHash?: string;
   expiresAt: Date;
+  createdAt: Date;
 }
 
 const localRefreshStore = new Map<string, LocalRefreshRecord>();
@@ -232,7 +233,7 @@ async function storeRefreshRecord(record: LocalRefreshRecord): Promise<void> {
       userId: record.userId,
       familyId: record.familyId,
       expiresAt: record.expiresAt,
-      createdAt: new Date(),
+      createdAt: record.createdAt,
     });
     return;
   }
@@ -258,7 +259,8 @@ export async function issueSessionTokens(
     { expiresIn: (process.env.REFRESH_TOKEN_TTL?.trim() || '7d') as jwt.SignOptions['expiresIn'] }
   );
   const tokenHash = hashOpaqueToken(rawRefreshToken);
-  const expiresAt = new Date(Date.now() + getRefreshMaxAgeMs());
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + getRefreshMaxAgeMs());
 
   await storeRefreshRecord({
     id: `rt-${crypto.randomUUID()}`,
@@ -266,6 +268,7 @@ export async function issueSessionTokens(
     userId: user.id,
     familyId,
     expiresAt,
+    createdAt: now,
   });
 
   setAuthCookie(res, accessToken, req);
@@ -298,6 +301,7 @@ export async function isSessionFamilyRevoked(familyId: string | undefined): Prom
     const revokedDoc = await RefreshTokenModel.findOne({
       familyId,
       revokedAt: { $exists: true },
+      replacedByHash: { $exists: false },
     })
       .select({ _id: 1 })
       .lean();
@@ -307,7 +311,7 @@ export async function isSessionFamilyRevoked(familyId: string | undefined): Prom
     }
   } else {
     for (const item of localRefreshStore.values()) {
-      if (item.familyId === familyId && item.revokedAt) {
+      if (item.familyId === familyId && item.revokedAt && !item.replacedByHash) {
         revokedSessionFamilies.add(familyId);
         return true;
       }
@@ -588,7 +592,79 @@ export function checkLocalPassword(userId: string, password: string): boolean {
   return password === 'demo123';
 }
 
+export interface PublicSessionSummary {
+  id: string;
+  sessionTag: string;
+  createdAt: string;
+  expiresAt: string;
+  isCurrent: boolean;
+}
+
+export function getSessionIdFromRequest(req: Request): string | undefined {
+  const token = extractTokenFromRequest(req);
+  if (!token) return undefined;
+  return verifyAuthToken(token)?.sid;
+}
+
+export async function listActiveUserSessions(
+  userId: string,
+  currentSessionId?: string
+): Promise<PublicSessionSummary[]> {
+  const now = new Date();
+  const byFamily = new Map<string, PublicSessionSummary>();
+
+  if (isMongoConnected()) {
+    const docs = await RefreshTokenModel.find({
+      userId,
+      revokedAt: { $exists: false },
+      expiresAt: { $gt: now },
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    for (const d of docs) {
+      if (revokedSessionFamilies.has(d.familyId) || byFamily.has(d.familyId)) continue;
+      byFamily.set(d.familyId, {
+        id: d.id,
+        sessionTag: d.familyId.slice(-8).toUpperCase(),
+        createdAt: new Date(d.createdAt || now).toISOString(),
+        expiresAt: new Date(d.expiresAt).toISOString(),
+        isCurrent: Boolean(currentSessionId && d.familyId === currentSessionId),
+      });
+    }
+    return Array.from(byFamily.values());
+  }
+
+  for (const item of localRefreshStore.values()) {
+    if (
+      item.userId !== userId ||
+      item.revokedAt ||
+      revokedSessionFamilies.has(item.familyId) ||
+      item.expiresAt.getTime() <= now.getTime() ||
+      byFamily.has(item.familyId)
+    ) {
+      continue;
+    }
+    byFamily.set(item.familyId, {
+      id: item.id,
+      sessionTag: item.familyId.slice(-8).toUpperCase(),
+      createdAt: item.createdAt.toISOString(),
+      expiresAt: item.expiresAt.toISOString(),
+      isCurrent: Boolean(currentSessionId && item.familyId === currentSessionId),
+    });
+  }
+  return Array.from(byFamily.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
 export function sanitizePublicUser(user: DemoUser): DemoUser {
+  const baseNotif = user.notificationsEnabled ?? true;
+  const prefs = user.notificationPreferences || {
+    orderUpdates: baseNotif,
+    campusCraveAlerts: baseNotif,
+    budgetAlerts: baseNotif,
+    communityNotifications: baseNotif,
+    promotionalNotifications: false,
+  };
   return {
     id: user.id,
     name: user.name,
@@ -598,6 +674,8 @@ export function sanitizePublicUser(user: DemoUser): DemoUser {
     hostelBlock: user.hostelBlock,
     restaurantId: user.restaurantId,
     dietaryPreference: user.dietaryPreference,
+    allergies: Array.isArray(user.allergies) ? user.allergies : [],
+    favoriteCuisines: Array.isArray(user.favoriteCuisines) ? user.favoriteCuisines : [],
     dailyBudget: user.dailyBudget ?? 150,
     weeklyBudget: user.weeklyBudget,
     monthlyBudget: user.monthlyBudget,
@@ -609,6 +687,11 @@ export function sanitizePublicUser(user: DemoUser): DemoUser {
     collegeIdNumber: user.collegeIdNumber,
     budgetAlertThreshold: user.budgetAlertThreshold,
     notificationsEnabled: user.notificationsEnabled,
+    notificationPreferences: prefs,
+    accountDeletionRequestedAt: user.accountDeletionRequestedAt,
+    accountDeletionReason: user.accountDeletionReason,
+    partnerAutoAcceptOrders: user.partnerAutoAcceptOrders ?? false,
+    adminDigestEnabled: user.adminDigestEnabled ?? true,
   };
 }
 

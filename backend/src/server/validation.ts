@@ -65,14 +65,37 @@ export const profileUpdateSchema = z.object({
   campusId: optionalSafeText(64),
   hostelBlock: optionalSafeText(80),
   dietaryPreference: z.enum(['ALL', 'VEG', 'NON_VEG']).optional(),
+  allergies: z.array(safeText(1, 40)).max(15).optional(),
+  favoriteCuisines: z.array(safeText(1, 40)).max(15).optional(),
   dailyBudget: z.number().finite().min(50).max(5000).optional(),
   weeklyBudget: z.number().finite().min(100).max(20000).optional(),
   monthlyBudget: z.number().finite().min(400).max(80000).optional(),
   budgetAlertThreshold: z.number().finite().min(10).max(100).optional(),
   notificationsEnabled: z.boolean().optional(),
+  notificationPreferences: z
+    .object({
+      orderUpdates: z.boolean(),
+      campusCraveAlerts: z.boolean(),
+      budgetAlerts: z.boolean(),
+      communityNotifications: z.boolean(),
+      promotionalNotifications: z.boolean(),
+    })
+    .optional(),
   collegeIdNumber: optionalSafeText(40),
   onboardingComplete: z.boolean().optional(),
   studentPassActive: z.boolean().optional(),
+  partnerAutoAcceptOrders: z.boolean().optional(),
+  adminDigestEnabled: z.boolean().optional(),
+});
+
+export const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Current password is required.').max(128),
+  newPassword: z.string().min(6, 'New password must be at least 6 characters.').max(128),
+});
+
+export const deleteAccountRequestSchema = z.object({
+  confirmText: z.literal('DELETE', { message: 'Type DELETE to confirm account deletion request.' }),
+  reason: optionalSafeText(300),
 });
 
 export const placeOrderSchema = z.object({

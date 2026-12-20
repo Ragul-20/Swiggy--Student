@@ -9,15 +9,17 @@
 
 export type SwiggyMcpVertical = 'food' | 'dineout';
 
+export interface SwiggyMcpVerticalStatus {
+  endpoint: string;
+  configured: boolean;
+  authenticated: boolean;
+  statusText: string;
+  verifiedAt?: string;
+}
+
 export interface SwiggyMcpStatus {
-  food: {
-    endpoint: string;
-    configured: boolean;
-  };
-  dineout: {
-    endpoint: string;
-    configured: boolean;
-  };
+  food: SwiggyMcpVerticalStatus;
+  dineout: SwiggyMcpVerticalStatus;
   authType: 'OAUTH_2_1_PKCE';
   docsUrl: string;
   oauthDiscoveryUrl: string;
@@ -26,6 +28,10 @@ export interface SwiggyMcpStatus {
 
 const DEFAULT_FOOD_URL = 'https://mcp.swiggy.com/food';
 const DEFAULT_DINEOUT_URL = 'https://mcp.swiggy.com/dineout';
+const mcpVerificationCache = new Map<
+  SwiggyMcpVertical,
+  { checkedAt: number; authenticated: boolean; statusText: string }
+>();
 
 function getEndpoint(vertical: SwiggyMcpVertical): string {
   if (vertical === 'food') {
@@ -41,16 +47,71 @@ function getToken(vertical: SwiggyMcpVertical): string {
   return (process.env.SWIGGY_MCP_DINEOUT_TOKEN || '').trim();
 }
 
-export function getSwiggyMcpStatus(): SwiggyMcpStatus {
+async function resolveVerticalStatus(
+  vertical: SwiggyMcpVertical,
+  verify = false
+): Promise<SwiggyMcpVerticalStatus> {
+  const endpoint = getEndpoint(vertical);
+  const token = getToken(vertical);
+  if (!token) {
+    return {
+      endpoint,
+      configured: false,
+      authenticated: false,
+      statusText: 'Not Authenticated (OAuth 2.1 PKCE token not configured)',
+    };
+  }
+
+  const cached = mcpVerificationCache.get(vertical);
+  if (!verify && cached && Date.now() - cached.checkedAt < 20_000) {
+    return {
+      endpoint,
+      configured: true,
+      authenticated: cached.authenticated,
+      statusText: cached.statusText,
+      verifiedAt: new Date(cached.checkedAt).toISOString(),
+    };
+  }
+
+  if (!verify) {
+    return {
+      endpoint,
+      configured: true,
+      authenticated: Boolean(cached?.authenticated),
+      statusText: cached
+        ? cached.statusText
+        : 'Token configured · Verification pending (click Verify Auth)',
+      verifiedAt: cached ? new Date(cached.checkedAt).toISOString() : undefined,
+    };
+  }
+
+  const res = await listSwiggyMcpTools(vertical, token);
+  const checkedAt = Date.now();
+  const statusText = res.ok
+    ? 'Connected & Verified (OAuth 2.1)'
+    : `Authentication failed (${res.error || 'OAuth verification failed'})`;
+  mcpVerificationCache.set(vertical, {
+    checkedAt,
+    authenticated: res.ok,
+    statusText,
+  });
   return {
-    food: {
-      endpoint: getEndpoint('food'),
-      configured: Boolean(getToken('food')),
-    },
-    dineout: {
-      endpoint: getEndpoint('dineout'),
-      configured: Boolean(getToken('dineout')),
-    },
+    endpoint,
+    configured: true,
+    authenticated: res.ok,
+    statusText,
+    verifiedAt: new Date(checkedAt).toISOString(),
+  };
+}
+
+export async function getSwiggyMcpStatus(verify = false): Promise<SwiggyMcpStatus> {
+  const [food, dineout] = await Promise.all([
+    resolveVerticalStatus('food', verify),
+    resolveVerticalStatus('dineout', verify),
+  ]);
+  return {
+    food,
+    dineout,
     authType: 'OAUTH_2_1_PKCE',
     docsUrl: 'https://mcp.swiggy.com/builders/docs/index.md',
     oauthDiscoveryUrl: 'https://mcp.swiggy.com/.well-known/oauth-authorization-server',

@@ -4,6 +4,7 @@ import {
   apiClient,
   setStoredJwtToken,
   subscribeToRealtimeStream,
+  type BackendHealth,
 } from '../lib/api.ts';
 import type {
   BudgetExpense,
@@ -86,6 +87,9 @@ interface AppContextValue {
   demoAccounts: DemoUser[];
   isLoading: boolean;
   backendMode: 'MONGODB_LIVE' | 'LOCAL_DEMO';
+  backendHealth: BackendHealth | null;
+  realtimeConnected: boolean;
+  refreshBackendHealth: () => Promise<BackendHealth | null>;
   isDemoModeEnabled: boolean;
   currentUser: DemoUser;
   authUser: DemoUser | null;
@@ -152,7 +156,10 @@ interface AppContextValue {
   updatePassword: (newPassword: string) => Promise<boolean>;
   resendVerificationEmail: (email: string) => Promise<boolean>;
   logout: () => Promise<boolean>;
-  updateCurrentUserProfile: (patch: Partial<DemoUser>) => Promise<void>;
+  updateCurrentUserProfile: (patch: Partial<DemoUser>) => Promise<{ ok: boolean; error?: string }>;
+  changeAccountPassword: (currentPassword: string, newPassword: string) => Promise<{ ok: boolean; error?: string }>;
+  logoutAllDevices: () => Promise<{ ok: boolean; error?: string }>;
+  requestAccountDeletion: (reason?: string) => Promise<{ ok: boolean; error?: string }>;
   // Orders & Coupons
   validateCoupon: (
     code: string,
@@ -336,6 +343,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [mongoConnected, setMongoConnected] = useState<boolean>(false);
+  const [backendHealth, setBackendHealth] = useState<BackendHealth | null>(null);
+  const [realtimeConnected, setRealtimeConnected] = useState<boolean>(false);
   const [serverHealthChecked, setServerHealthChecked] = useState<boolean>(false);
   const [serverDemoEnabled, setServerDemoEnabled] = useState<boolean>(!import.meta.env.PROD);
   const [authUser, setAuthUser] = useState<DemoUser | null>(null);
@@ -450,10 +459,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? Boolean(healthRes.data.demoLoginEnabled ?? healthRes.data.demoModeEnabled)
           : !import.meta.env.PROD || envClientDemoFlag;
       if (active && healthRes.ok && healthRes.data) {
+        setBackendHealth(healthRes.data);
         setMongoConnected(Boolean(healthRes.data.mongoConnected));
         setServerDemoEnabled(demoAllowed);
         setServerHealthChecked(true);
       } else if (active) {
+        setBackendHealth(null);
         setServerDemoEnabled(demoAllowed);
       }
 
@@ -494,11 +505,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Live SSE realtime subscription ONLY while authenticated (auto-disconnects on logout)
   useEffect(() => {
-    if (!authUser?.id) return;
-    return subscribeToRealtimeStream(selectedCampusId, () => {
-      void refreshFromBackend();
-    });
+    if (!authUser?.id) {
+      setRealtimeConnected(false);
+      return;
+    }
+    return subscribeToRealtimeStream(
+      selectedCampusId,
+      () => {
+        void refreshFromBackend();
+      },
+      setRealtimeConnected
+    );
   }, [authUser?.id, refreshFromBackend, selectedCampusId]);
+
+  const refreshBackendHealth = useCallback(async (): Promise<BackendHealth | null> => {
+    const res = await apiClient.getHealth();
+    if (res.ok && res.data) {
+      setBackendHealth(res.data);
+      setMongoConnected(Boolean(res.data.mongoConnected));
+      return res.data;
+    }
+    setBackendHealth(null);
+    return null;
+  }, []);
 
   useEffect(() => {
     try {
@@ -833,11 +862,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [acquireActionLock, pushToast, refreshFromBackend, releaseActionLock]);
 
   const updateCurrentUserProfile = useCallback(
-    async (patch: Partial<DemoUser>) => {
+    async (patch: Partial<DemoUser>): Promise<{ ok: boolean; error?: string }> => {
       const res = await apiClient.updateProfile(patch);
       if (!res.ok || !res.data) {
-        pushToast(res.error || 'Failed to save profile preferences.', 'error');
-        return;
+        const msg = res.error || 'Failed to save profile preferences.';
+        pushToast(msg, 'error');
+        return { ok: false, error: msg };
       }
       const saved = res.data.user;
       setAuthUser(saved);
@@ -850,8 +880,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         localStorage.setItem(CAMPUS_STORAGE_KEY, patch.campusId);
       }
       pushToast('Profile & preferences saved', 'success');
+      return { ok: true };
     },
     [pushToast]
+  );
+
+  const changeAccountPassword = useCallback(
+    async (currentPassword: string, newPassword: string): Promise<{ ok: boolean; error?: string }> => {
+      const res = await apiClient.changePassword(currentPassword, newPassword);
+      if (!res.ok || !res.data) {
+        const msg = res.error || 'Failed to change password.';
+        pushToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      if (res.data.token) setStoredJwtToken(res.data.token);
+      if (res.data.user) setAuthUser(res.data.user);
+      pushToast('Password updated and previous device sessions revoked.', 'success');
+      return { ok: true };
+    },
+    [pushToast]
+  );
+
+  const logoutAllDevices = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    const res = await apiClient.revokeAllSessions();
+    if (!res.ok) {
+      const msg = res.error || 'Could not revoke sessions on server.';
+      pushToast(msg, 'error');
+      return { ok: false, error: msg };
+    }
+    setStoredJwtToken(null);
+    setAuthUser(null);
+    setPendingRedirectPath(null);
+    setRealtimeConnected(false);
+    setEcosystem(PUBLIC_PLACEHOLDER_STATE);
+    await refreshFromBackend();
+    navigate('/');
+    pushToast('Signed out from all active devices.', 'info');
+    return { ok: true };
+  }, [navigate, pushToast, refreshFromBackend]);
+
+  const requestAccountDeletion = useCallback(
+    async (reason?: string): Promise<{ ok: boolean; error?: string }> => {
+      const res = await apiClient.requestAccountDeletion('DELETE', reason);
+      if (!res.ok || !res.data) {
+        const msg = res.error || 'Failed to submit deletion request.';
+        pushToast(msg, 'error');
+        return { ok: false, error: msg };
+      }
+      setAuthUser(res.data.user);
+      await refreshFromBackend();
+      pushToast('Account deletion request submitted for review.', 'info');
+      return { ok: true };
+    },
+    [pushToast, refreshFromBackend]
   );
 
   // ---------- CART ----------
@@ -1947,6 +2028,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     demoAccounts,
     isLoading,
     backendMode: mongoConnected ? 'MONGODB_LIVE' : 'LOCAL_DEMO',
+    backendHealth,
+    realtimeConnected,
+    refreshBackendHealth,
     isDemoModeEnabled,
     currentUser,
     authUser,
@@ -1985,6 +2069,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     resendVerificationEmail,
     logout,
     updateCurrentUserProfile,
+    changeAccountPassword,
+    logoutAllDevices,
+    requestAccountDeletion,
     validateCoupon,
     placeOrder,
     updateOrderStatus,

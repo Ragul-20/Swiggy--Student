@@ -18,6 +18,14 @@ export interface Campus {
   pickupHubs: string[];
 }
 
+export interface NotificationPreferences {
+  orderUpdates: boolean;
+  campusCraveAlerts: boolean;
+  budgetAlerts: boolean;
+  communityNotifications: boolean;
+  promotionalNotifications: boolean;
+}
+
 export interface DemoUser {
   id: string;
   name: string;
@@ -27,6 +35,8 @@ export interface DemoUser {
   hostelBlock?: string;
   restaurantId?: string;
   dietaryPreference: DietaryPreference;
+  allergies?: string[];
+  favoriteCuisines?: string[];
   dailyBudget?: number;
   weeklyBudget: number;
   monthlyBudget: number;
@@ -38,6 +48,11 @@ export interface DemoUser {
   collegeIdNumber?: string;
   budgetAlertThreshold?: number;
   notificationsEnabled?: boolean;
+  notificationPreferences?: NotificationPreferences;
+  accountDeletionRequestedAt?: string;
+  accountDeletionReason?: string;
+  partnerAutoAcceptOrders?: boolean;
+  adminDigestEnabled?: boolean;
   demoPassword?: string;
 }
 

@@ -126,6 +126,7 @@ export async function apiRequest<T>(
       path.startsWith('/api/auth/register') ||
       path.startsWith('/api/auth/refresh') ||
       path.startsWith('/api/auth/logout') ||
+      path.startsWith('/api/auth/change-password') ||
       path.startsWith('/api/auth/otp/') ||
       path.startsWith('/api/auth/demo-login');
 
@@ -164,16 +165,46 @@ export async function apiRequest<T>(
   }
 }
 
+export interface McpVerticalStatus {
+  endpoint: string;
+  configured: boolean;
+  authenticated: boolean;
+  statusText: string;
+  verifiedAt?: string;
+}
+
+export interface McpStatusPayload {
+  food: McpVerticalStatus;
+  dineout: McpVerticalStatus;
+  authType: 'OAUTH_2_1_PKCE';
+  docsUrl: string;
+  oauthDiscoveryUrl: string;
+  clientConfigured: boolean;
+}
+
+export interface ActiveSessionSummary {
+  id: string;
+  sessionTag: string;
+  createdAt: string;
+  expiresAt: string;
+  isCurrent: boolean;
+}
+
 export interface BackendHealth {
   ok: boolean;
   geminiConfigured: boolean;
   geminiModel: string;
   mongoConfigured: boolean;
   mongoConnected: boolean;
+  redisConfigured: boolean;
+  redisConnected: boolean;
+  resendConfigured?: boolean;
+  realtime?: { transport: 'SSE'; activeClients: number };
   authMode: 'JWT';
   demoModeEnabled: boolean;
   demoLoginEnabled?: boolean;
   platformAdminDemoEnabled?: boolean;
+  swiggyMcp?: McpStatusPayload;
 }
 
 export const apiClient = {
@@ -276,6 +307,22 @@ export const apiClient = {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    apiRequest<{ ok: boolean; token: string; user: DemoUser }>('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    }),
+  getActiveSessions: () =>
+    apiRequest<{ sessions: ActiveSessionSummary[] }>('/api/auth/sessions'),
+  revokeAllSessions: () =>
+    apiRequest<{ ok: boolean }>('/api/auth/sessions/revoke-all', { method: 'POST' }, false),
+  requestAccountDeletion: (confirmText: 'DELETE', reason?: string) =>
+    apiRequest<{ ok: boolean; user: DemoUser }>('/api/auth/delete-account-request', {
+      method: 'POST',
+      body: JSON.stringify({ confirmText, reason }),
+    }),
+  getMcpStatus: (verify = false) =>
+    apiRequest<McpStatusPayload>(verify ? '/api/mcp/status?verify=true' : '/api/mcp/status'),
   getOrders: () => apiRequest<{ orders: Order[] }>('/api/orders'),
   getOrderById: (orderId: string) =>
     apiRequest<{ order: Order }>(`/api/orders/${encodeURIComponent(orderId)}`),
@@ -580,18 +627,26 @@ export const apiClient = {
 
 export function subscribeToRealtimeStream(
   campusId: string,
-  onEvent: () => void
+  onEvent: () => void,
+  onStatusChange?: (connected: boolean) => void
 ): () => void {
-  if (typeof EventSource === 'undefined') return () => {};
+  if (typeof EventSource === 'undefined') {
+    onStatusChange?.(false);
+    return () => {};
+  }
   const url = buildApiUrl(`/api/realtime/events?campusId=${encodeURIComponent(campusId)}`);
   const es = new EventSource(url, { withCredentials: true });
   const handler = () => onEvent();
+  es.addEventListener('connected', () => onStatusChange?.(true));
+  es.onopen = () => onStatusChange?.(true);
+  es.onerror = () => onStatusChange?.(false);
   es.addEventListener('ecosystem:update', handler);
   es.addEventListener('crave:update', handler);
   es.addEventListener('order:update', handler);
   es.addEventListener('notification:new', handler);
   es.addEventListener('community:update', handler);
   return () => {
+    onStatusChange?.(false);
     es.close();
   };
 }

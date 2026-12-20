@@ -629,6 +629,46 @@ export async function updateUserPassword(userId: string, newPassword: string): P
   await revokeAllUserSessions(userId);
 }
 
+export async function changeOwnPasswordAction(
+  userId: string,
+  currentPassword: string,
+  newPassword: string
+): Promise<DemoUser> {
+  if (!currentPassword || !newPassword) {
+    throw new ApiError(400, 'Current password and new password are required.');
+  }
+  if (newPassword.length < 6) {
+    throw new ApiError(400, 'New password must be at least 6 characters.');
+  }
+  if (currentPassword === newPassword) {
+    throw new ApiError(400, 'New password must be different from your current password.');
+  }
+
+  let userOut: DemoUser;
+  if (isMongoConnected()) {
+    const doc = await UserModel.findOne({ id: userId }).select('+passwordHash').lean();
+    if (!doc) throw new ApiError(404, 'Account not found.');
+    if (!verifyPassword(currentPassword, String(doc.passwordHash || ''))) {
+      throw new ApiError(401, 'Current password is incorrect.');
+    }
+    userOut = sanitizePublicUser(
+      stripMongoDoc(doc as unknown as Record<string, unknown>) as unknown as DemoUser
+    );
+  } else {
+    const found = localStore.users.find((u) => u.id === userId);
+    if (!found) throw new ApiError(404, 'Account not found.');
+    const storedHash = localPasswordMap.get(found.id);
+    const valid = storedHash ? verifyPassword(currentPassword, storedHash) : currentPassword === 'demo123';
+    if (!valid) {
+      throw new ApiError(401, 'Current password is incorrect.');
+    }
+    userOut = sanitizePublicUser(found);
+  }
+
+  await updateUserPassword(userId, newPassword);
+  return userOut;
+}
+
 export async function createPasswordResetTokenAction(email: string): Promise<{ token: string; user: DemoUser } | null> {
   const normalized = email.trim().toLowerCase();
   const user = await findUserByEmail(normalized);
@@ -836,6 +876,16 @@ export async function updateOwnProfile(
   ) {
     safePatch.dietaryPreference = patch.dietaryPreference;
   }
+  if (Array.isArray(patch.allergies)) {
+    safePatch.allergies = Array.from(
+      new Set(patch.allergies.map((a) => String(a).trim()).filter(Boolean))
+    ).slice(0, 15);
+  }
+  if (Array.isArray(patch.favoriteCuisines)) {
+    safePatch.favoriteCuisines = Array.from(
+      new Set(patch.favoriteCuisines.map((c) => String(c).trim()).filter(Boolean))
+    ).slice(0, 15);
+  }
   if (typeof patch.dailyBudget === 'number' && patch.dailyBudget >= 50) {
     safePatch.dailyBudget = Math.round(patch.dailyBudget);
   }
@@ -848,7 +898,17 @@ export async function updateOwnProfile(
   if (typeof patch.budgetAlertThreshold === 'number') {
     safePatch.budgetAlertThreshold = Math.min(100, Math.max(10, Math.round(patch.budgetAlertThreshold)));
   }
-  if (typeof patch.notificationsEnabled === 'boolean') {
+  if (patch.notificationPreferences && typeof patch.notificationPreferences === 'object') {
+    const np = patch.notificationPreferences;
+    safePatch.notificationPreferences = {
+      orderUpdates: Boolean(np.orderUpdates),
+      campusCraveAlerts: Boolean(np.campusCraveAlerts),
+      budgetAlerts: Boolean(np.budgetAlerts),
+      communityNotifications: Boolean(np.communityNotifications),
+      promotionalNotifications: Boolean(np.promotionalNotifications),
+    };
+    safePatch.notificationsEnabled = Object.values(safePatch.notificationPreferences).some(Boolean);
+  } else if (typeof patch.notificationsEnabled === 'boolean') {
     safePatch.notificationsEnabled = patch.notificationsEnabled;
   }
   if (typeof patch.collegeIdNumber === 'string' && patch.collegeIdNumber.trim()) {
@@ -859,6 +919,12 @@ export async function updateOwnProfile(
   }
   if (typeof patch.studentPassActive === 'boolean') {
     safePatch.studentPassActive = patch.studentPassActive;
+  }
+  if (typeof patch.partnerAutoAcceptOrders === 'boolean') {
+    safePatch.partnerAutoAcceptOrders = patch.partnerAutoAcceptOrders;
+  }
+  if (typeof patch.adminDigestEnabled === 'boolean') {
+    safePatch.adminDigestEnabled = patch.adminDigestEnabled;
   }
 
   if (isMongoConnected()) {
@@ -877,6 +943,58 @@ export async function updateOwnProfile(
   if (idx < 0) throw new ApiError(404, 'User account not found.');
   localStore.users[idx] = { ...localStore.users[idx], ...safePatch };
   return sanitizePublicUser(localStore.users[idx]);
+}
+
+export async function requestAccountDeletionAction(
+  user: DemoUser,
+  reason?: string
+): Promise<DemoUser> {
+  const requestedAt = new Date().toISOString();
+  const cleanReason = reason?.trim() || 'Requested from Account Settings';
+
+  let updatedUser: DemoUser;
+  if (isMongoConnected()) {
+    const updated = await UserModel.findOneAndUpdate(
+      { id: user.id },
+      {
+        $set: {
+          accountDeletionRequestedAt: requestedAt,
+          accountDeletionReason: cleanReason,
+        },
+      },
+      { new: true }
+    ).lean();
+    if (!updated) throw new ApiError(404, 'User account not found.');
+    updatedUser = sanitizePublicUser(
+      stripMongoDoc(updated as unknown as Record<string, unknown>) as unknown as DemoUser
+    );
+  } else {
+    const idx = localStore.users.findIndex((u) => u.id === user.id);
+    if (idx < 0) throw new ApiError(404, 'User account not found.');
+    localStore.users[idx] = {
+      ...localStore.users[idx],
+      accountDeletionRequestedAt: requestedAt,
+      accountDeletionReason: cleanReason,
+    };
+    updatedUser = sanitizePublicUser(localStore.users[idx]);
+  }
+
+  await createSupportTicketAction(user, {
+    category: 'OTHER',
+    subject: `Account Deletion Request (${user.email})`,
+    message: cleanReason,
+  });
+
+  await recordAuditLog({
+    actor: user,
+    action: 'ACCOUNT_DELETION_REQUESTED',
+    targetType: 'USER',
+    targetId: user.id,
+    campusId: user.campusId,
+    summary: `Account deletion requested by ${user.email}: ${cleanReason}`,
+  });
+
+  return updatedUser;
 }
 
 // ---------- CAMPUS CRAVE SLOTS, SMART BATCH AGGREGATION & PRICING ----------

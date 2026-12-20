@@ -52,6 +52,8 @@ export interface UserDoc {
   hostelBlock?: string;
   restaurantId?: string;
   dietaryPreference: 'ALL' | 'VEG' | 'NON_VEG';
+  allergies?: string[];
+  favoriteCuisines?: string[];
   dailyBudget?: number;
   weeklyBudget: number;
   monthlyBudget: number;
@@ -63,6 +65,17 @@ export interface UserDoc {
   collegeIdNumber?: string;
   budgetAlertThreshold?: number;
   notificationsEnabled?: boolean;
+  notificationPreferences?: {
+    orderUpdates: boolean;
+    campusCraveAlerts: boolean;
+    budgetAlerts: boolean;
+    communityNotifications: boolean;
+    promotionalNotifications: boolean;
+  };
+  accountDeletionRequestedAt?: string;
+  accountDeletionReason?: string;
+  partnerAutoAcceptOrders?: boolean;
+  adminDigestEnabled?: boolean;
 }
 
 const UserSchema = new Schema<UserDoc>(
@@ -82,6 +95,8 @@ const UserSchema = new Schema<UserDoc>(
     hostelBlock: { type: String },
     restaurantId: { type: String },
     dietaryPreference: { type: String, enum: ['ALL', 'VEG', 'NON_VEG'], default: 'ALL' },
+    allergies: { type: [String], default: [] },
+    favoriteCuisines: { type: [String], default: [] },
     dailyBudget: { type: Number, default: 150, min: 0 },
     weeklyBudget: { type: Number, default: 700, min: 0 },
     monthlyBudget: { type: Number, default: 2800, min: 0 },
@@ -97,6 +112,26 @@ const UserSchema = new Schema<UserDoc>(
     collegeIdNumber: { type: String },
     budgetAlertThreshold: { type: Number, default: 80, min: 10, max: 100 },
     notificationsEnabled: { type: Boolean, default: true },
+    notificationPreferences: {
+      type: {
+        orderUpdates: { type: Boolean, default: true },
+        campusCraveAlerts: { type: Boolean, default: true },
+        budgetAlerts: { type: Boolean, default: true },
+        communityNotifications: { type: Boolean, default: true },
+        promotionalNotifications: { type: Boolean, default: false },
+      },
+      default: {
+        orderUpdates: true,
+        campusCraveAlerts: true,
+        budgetAlerts: true,
+        communityNotifications: true,
+        promotionalNotifications: false,
+      },
+    },
+    accountDeletionRequestedAt: { type: String },
+    accountDeletionReason: { type: String },
+    partnerAutoAcceptOrders: { type: Boolean, default: false },
+    adminDigestEnabled: { type: Boolean, default: true },
   },
   { ...baseOptions, timestamps: true }
 );
