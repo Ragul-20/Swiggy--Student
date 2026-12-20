@@ -1,0 +1,93 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --brand-orange: #FC4C02;
+    --brand-orange-deep: #E9440A;
+    --bg-warm: #FFF8F4;
+    --card-tint: #FFF0E8;
+    --text-primary: #242424;
+    --text-secondary: #686868;
+    --success-green: #16A36A;
+  }
+
+  body {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: #FFF8F4;
+    color: #242424;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: 'Outfit', 'Plus Jakarta Sans', sans-serif;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .font-mono-num {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* High-contrast, surface-aware text selection so white hero/navbar copy and buttons never vanish */
+  ::selection {
+    background-color: #FFD9C7;
+    color: #242424;
+  }
+
+  .bg-\[\#FC4C02\]::selection,
+  .bg-\[\#FC4C02\] ::selection {
+    background-color: #FFFFFF;
+    color: #242424;
+  }
+
+  .bg-white::selection,
+  .bg-white ::selection,
+  .bg-\[\#FFF8F4\]::selection,
+  .bg-\[\#FFF8F4\] ::selection,
+  .bg-\[\#FFF0E8\]::selection,
+  .bg-\[\#FFF0E8\] ::selection {
+    background-color: #FFD9C7;
+    color: #242424;
+  }
+}
+
+/* Smooth scrollbar hiding for horizontal mobile carousels */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes floatSlow {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-7px);
+  }
+}
+
+.animate-float-slow {
+  animation: floatSlow 6s ease-in-out infinite;
+}
+
+.animate-float-delayed {
+  animation: floatSlow 7.2s ease-in-out 1.1s infinite;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-float-slow,
+  .animate-float-delayed {
+    animation: none;
+  }
+}

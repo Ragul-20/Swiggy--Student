@@ -1,0 +1,6 @@
+{
+  "name": "Swiggy Student",
+  "description": "Student Life. Smarter Bites. Better Prices. Affordable food discovery, smart campus budgets, AI meal guidance, and collective Campus Crave deals for college students across India.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
